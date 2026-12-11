@@ -22,13 +22,24 @@ Biến môi trường:
                     Khi host trên Render, trỏ nó vào Persistent Disk (vd. /var/data),
                     nếu không dữ liệu sẽ mất mỗi lần server khởi động lại.
     MAX_UPLOAD_MB   dung lượng tối đa của 1 file cập nhật (mặc định 300).
+
+Tự build .exe từ file .py (tuỳ chọn, xem HUONG_DAN_BUILD_TU_DONG.md):
+    GH_TOKEN        token GitHub (fine-grained, quyền Actions: Read and write trên repo build).
+    GH_REPO         repo chứa workflow build, dạng  tenban/fc-autobuy-build.
+    BUILD_SECRET    chuỗi bí mật dùng chung giữa server này và GitHub Actions (đặt cả 2 nơi).
+    PUBLIC_URL      địa chỉ công khai của server (vd. https://xxx.onrender.com) để GitHub gọi ngược lại.
+    GH_WORKFLOW     tên file workflow (mặc định build.yml).   GH_REF  nhánh (mặc định main).
 """
+import ast
 import hashlib
+import json
 import os
 import re
 import secrets
 import sqlite3
 import time
+import urllib.error
+import urllib.request
 import uuid
 from functools import wraps
 
@@ -40,7 +51,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", HERE)
 APP_DB = os.path.join(DATA_DIR, "licenses.db")
 RELEASES_DIR = os.path.join(DATA_DIR, "releases")
+BUILDS_DIR = os.path.join(DATA_DIR, "builds")
 os.makedirs(RELEASES_DIR, exist_ok=True)
+os.makedirs(BUILDS_DIR, exist_ok=True)
 
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
 # Token mặc định cũ cũng bị coi là "chưa cấu hình" để tránh để lộ trang admin.
@@ -48,10 +61,21 @@ ADMIN_ENABLED = bool(ADMIN_TOKEN) and ADMIN_TOKEN != "doi-token-nay-ngay"
 
 MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "300"))
 
+# --- Tự build .exe bằng GitHub Actions (máy Windows miễn phí của GitHub) ---
+GH_TOKEN = os.environ.get("GH_TOKEN", "")
+GH_REPO = os.environ.get("GH_REPO", "").strip().strip("/")
+GH_WORKFLOW = os.environ.get("GH_WORKFLOW", "build.yml")
+GH_REF = os.environ.get("GH_REF", "main")
+BUILD_SECRET = os.environ.get("BUILD_SECRET", "")
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
+BUILD_ENABLED = bool(GH_TOKEN and GH_REPO and BUILD_SECRET)
+MAX_PY_MB = 50
+BUILD_TIMEOUT = 45 * 60  # giây: build kẹt quá lâu thì coi như lỗi
+
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024 + 1024 * 1024
 # Host sau proxy (Render, Nginx...) -> lấy đúng IP khách để chống dò mật khẩu.
-app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 
 # ---------------------------------------------------------------- DB helpers
@@ -110,6 +134,25 @@ def init_db():
             published   INTEGER NOT NULL DEFAULT 1,
             downloads   INTEGER NOT NULL DEFAULT 0,
             created_at  REAL NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS builds (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id      TEXT NOT NULL UNIQUE,
+            version     TEXT NOT NULL,
+            notes       TEXT,
+            mandatory   INTEGER NOT NULL DEFAULT 0,
+            filename    TEXT NOT NULL,
+            source_name TEXT,
+            status      TEXT NOT NULL DEFAULT 'queued',
+            message     TEXT,
+            log_url     TEXT,
+            release_id  INTEGER,
+            created_at  REAL NOT NULL,
+            updated_at  REAL NOT NULL
         )
         """
     )
@@ -361,7 +404,7 @@ def api_update_download():
 @app.get("/api/admin/ping")
 @admin_required
 def admin_ping():
-    return jsonify(ok=True, max_upload_mb=MAX_UPLOAD_MB)
+    return jsonify(ok=True, max_upload_mb=MAX_UPLOAD_MB, build_enabled=BUILD_ENABLED)
 
 
 @app.post("/api/admin/keys")
@@ -504,6 +547,32 @@ def admin_list_releases():
     return jsonify([release_to_dict(r) for r in rows])
 
 
+def create_release(db, save_fn, filename, version, notes, mandatory):
+    """Lưu file + ghi 1 bản phát hành. save_fn(path) ghi nội dung file ra path.
+    Trả về (dict_kết_quả, None) hoặc (None, (response, code))."""
+    if db.execute("SELECT 1 FROM releases WHERE version=?", (version,)).fetchone():
+        return None, (jsonify(error="version_exists", message=f"Phiên bản {version} đã có rồi."), 409)
+    safe = secure_filename(filename) or "update.bin"
+    stored = f"{int(time.time())}_{uuid.uuid4().hex[:8]}_{safe}"
+    path = os.path.join(RELEASES_DIR, stored)
+    save_fn(path)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    size = os.path.getsize(path)
+    if size == 0:
+        os.remove(path)
+        return None, (jsonify(error="empty_file"), 400)
+    cur = db.execute(
+        "INSERT INTO releases (version, filename, stored_name, size, sha256, notes, mandatory, published, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
+        (version, safe, stored, size, h.hexdigest(), notes, mandatory, time.time()),
+    )
+    db.commit()
+    return dict(id=cur.lastrowid, version=version, size=size, sha256=h.hexdigest()), None
+
+
 @app.post("/api/admin/releases")
 @admin_required
 def admin_upload_release():
@@ -515,30 +584,10 @@ def admin_upload_release():
         return jsonify(error="no_file"), 400
     if not vkey(version) or len(version) > 32:
         return jsonify(error="bad_version", message="Phiên bản phải có dạng số, ví dụ 1.0.1"), 400
-
-    db = get_db()
-    if db.execute("SELECT 1 FROM releases WHERE version=?", (version,)).fetchone():
-        return jsonify(error="version_exists", message=f"Phiên bản {version} đã có rồi."), 409
-
-    safe = secure_filename(f.filename) or "update.bin"
-    stored = f"{int(time.time())}_{uuid.uuid4().hex[:8]}_{safe}"
-    path = os.path.join(RELEASES_DIR, stored)
-    f.save(path)
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            h.update(chunk)
-    size = os.path.getsize(path)
-    if size == 0:
-        os.remove(path)
-        return jsonify(error="empty_file"), 400
-    db.execute(
-        "INSERT INTO releases (version, filename, stored_name, size, sha256, notes, mandatory, published, created_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
-        (version, safe, stored, size, h.hexdigest(), notes, mandatory, time.time()),
-    )
-    db.commit()
-    return jsonify(ok=True, version=version, size=size, sha256=h.hexdigest())
+    res, err = create_release(get_db(), f.save, f.filename, version, notes, mandatory)
+    if err:
+        return err
+    return jsonify(ok=True, version=res["version"], size=res["size"], sha256=res["sha256"])
 
 
 @app.post("/api/admin/releases/<int:rid>")
@@ -575,6 +624,306 @@ def admin_delete_release(rid):
     except OSError:
         pass
     return jsonify(ok=True)
+
+
+# ------------------------------------------------- auto build (.py -> .exe)
+def build_to_dict(row):
+    d = dict(row)
+    d.pop("source_name", None)
+    d.pop("job_id", None)
+    return d
+
+
+def source_path(row):
+    return os.path.join(BUILDS_DIR, row["source_name"]) if row["source_name"] else None
+
+
+def drop_source(row):
+    p = source_path(row)
+    if p:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+def server_base_url():
+    return PUBLIC_URL or request.url_root.rstrip("/")
+
+
+def dispatch_build(job_id, version, base_url):
+    """Nhờ GitHub Actions chạy workflow build. Trả về None nếu OK, hoặc chuỗi lỗi."""
+    url = f"https://api.github.com/repos/{GH_REPO}/actions/workflows/{GH_WORKFLOW}/dispatches"
+    body = json.dumps(
+        {"ref": GH_REF, "inputs": {"job_id": job_id, "version": version, "server_url": base_url}}
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {GH_TOKEN}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "fc-license-server",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=25):
+            return None
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:300]
+        hint = ""
+        if e.code in (401, 403):
+            hint = " (kiểm tra GH_TOKEN còn hạn và có quyền Actions: Read and write)"
+        elif e.code == 404:
+            hint = " (kiểm tra GH_REPO, GH_WORKFLOW và file workflow đã nằm trên nhánh GH_REF)"
+        elif e.code == 422:
+            hint = " (nhánh GH_REF không tồn tại hoặc workflow thiếu khai báo workflow_dispatch)"
+        return f"GitHub trả lỗi {e.code}{hint}: {detail}"
+    except Exception as e:  # mạng lỗi, timeout...
+        return f"Không gọi được GitHub: {e}"
+
+
+def check_source(data):
+    """Kiểm tra file .py trước khi tốn phút build. Trả về chuỗi lỗi hoặc None."""
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return "File .py phải lưu dạng UTF-8."
+    try:
+        ast.parse(text)
+    except SyntaxError as e:
+        return f"File .py có lỗi cú pháp ở dòng {e.lineno}: {e.msg}"
+    # Chặn nhầm file chưa vá license -> build ra .exe không cần key.
+    if "import license_client" not in text or "license_client.check_license" not in text:
+        return (
+            "File .py chưa có đoạn kiểm tra key (import license_client và license_client.check_license()). "
+            "Dùng file đã vá sẵn trong patched_app/ làm gốc."
+        )
+    return None
+
+
+@app.post("/api/admin/builds")
+@admin_required
+def admin_create_build():
+    if not BUILD_ENABLED:
+        return (
+            jsonify(
+                error="build_disabled",
+                message="Chưa bật tự build: server thiếu biến GH_TOKEN / GH_REPO / BUILD_SECRET "
+                "(xem HUONG_DAN_BUILD_TU_DONG.md).",
+            ),
+            503,
+        )
+    f = request.files.get("file")
+    version = (request.form.get("version") or "").strip()
+    notes = (request.form.get("notes") or "").strip()[:2000]
+    mandatory = 1 if request.form.get("mandatory") in ("1", "true", "on") else 0
+    if f is None or not f.filename:
+        return jsonify(error="no_file"), 400
+    if not f.filename.lower().endswith(".py"):
+        return jsonify(error="not_py", message="Chỉ nhận file .py để tự build."), 400
+    if not vkey(version) or len(version) > 32:
+        return jsonify(error="bad_version", message="Phiên bản phải có dạng số, ví dụ 1.0.1"), 400
+
+    data = f.read(MAX_PY_MB * 1024 * 1024 + 1)
+    if not data:
+        return jsonify(error="empty_file", message="File rỗng."), 400
+    if len(data) > MAX_PY_MB * 1024 * 1024:
+        return jsonify(error="too_large", message=f"File .py vượt quá {MAX_PY_MB} MB."), 413
+    problem = check_source(data)
+    if problem:
+        return jsonify(error="bad_source", message=problem), 400
+
+    db = get_db()
+    if db.execute("SELECT 1 FROM releases WHERE version=?", (version,)).fetchone():
+        return jsonify(error="version_exists", message=f"Phiên bản {version} đã được phát hành rồi."), 409
+    if db.execute(
+        "SELECT 1 FROM builds WHERE version=? AND status IN ('queued','building')", (version,)
+    ).fetchone():
+        return jsonify(error="build_running", message=f"Đang build phiên bản {version} rồi, chờ nó xong đã."), 409
+    top = max((vkey(r["version"]) for r in db.execute("SELECT version FROM releases").fetchall()), default=())
+    if top and vkey(version) <= top:
+        return (
+            jsonify(
+                error="version_too_low",
+                message="Số phiên bản phải lớn hơn bản đã phát hành mới nhất, nếu không khách sẽ không thấy cập nhật.",
+            ),
+            400,
+        )
+
+    job_id = secrets.token_urlsafe(24)
+    src_name = f"{int(time.time())}_{uuid.uuid4().hex[:8]}.py"
+    with open(os.path.join(BUILDS_DIR, src_name), "wb") as fh:
+        fh.write(data)
+    now = time.time()
+    cur = db.execute(
+        "INSERT INTO builds (job_id, version, notes, mandatory, filename, source_name, status, created_at, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
+        (job_id, version, notes, mandatory, secure_filename(f.filename) or "fc_autobuy.py", src_name, now, now),
+    )
+    db.commit()
+    bid = cur.lastrowid
+
+    err = dispatch_build(job_id, version, server_base_url())
+    if err:
+        row = db.execute("SELECT * FROM builds WHERE id=?", (bid,)).fetchone()
+        drop_source(row)
+        db.execute("DELETE FROM builds WHERE id=?", (bid,))
+        db.commit()
+        return jsonify(error="dispatch_failed", message=err), 502
+    return jsonify(ok=True, id=bid, version=version)
+
+
+@app.get("/api/admin/builds")
+@admin_required
+def admin_list_builds():
+    db = get_db()
+    now = time.time()
+    # Build kẹt quá lâu (workflow bị huỷ/không chạy) -> đánh dấu lỗi để khỏi chờ mãi.
+    stale = db.execute(
+        "SELECT * FROM builds WHERE status IN ('queued','building') AND updated_at < ?", (now - BUILD_TIMEOUT,)
+    ).fetchall()
+    for r in stale:
+        db.execute(
+            "UPDATE builds SET status='failed', message=?, updated_at=? WHERE id=?",
+            ("Quá thời gian chờ, GitHub không báo kết quả về.", now, r["id"]),
+        )
+    if stale:
+        db.commit()
+    rows = db.execute("SELECT * FROM builds ORDER BY id DESC LIMIT 30").fetchall()
+    return jsonify([build_to_dict(r) for r in rows])
+
+
+@app.post("/api/admin/builds/<int:bid>/retry")
+@admin_required
+def admin_retry_build(bid):
+    if not BUILD_ENABLED:
+        return jsonify(error="build_disabled", message="Chưa bật tự build."), 503
+    db = get_db()
+    row = db.execute("SELECT * FROM builds WHERE id=?", (bid,)).fetchone()
+    if row is None:
+        return jsonify(error="not_found"), 404
+    if row["status"] != "failed":
+        return jsonify(error="not_failed", message="Chỉ build lỗi mới chạy lại được."), 400
+    p = source_path(row)
+    if not p or not os.path.isfile(p):
+        return jsonify(error="source_missing", message="File .py đã bị xoá, hãy tải lên lại."), 410
+    if db.execute("SELECT 1 FROM releases WHERE version=?", (row["version"],)).fetchone():
+        return jsonify(error="version_exists", message=f"Phiên bản {row['version']} đã được phát hành rồi."), 409
+    now = time.time()
+    db.execute(
+        "UPDATE builds SET status='queued', message=NULL, log_url=NULL, updated_at=? WHERE id=?", (now, bid)
+    )
+    db.commit()
+    err = dispatch_build(row["job_id"], row["version"], server_base_url())
+    if err:
+        db.execute("UPDATE builds SET status='failed', message=?, updated_at=? WHERE id=?", (err, time.time(), bid))
+        db.commit()
+        return jsonify(error="dispatch_failed", message=err), 502
+    return jsonify(ok=True)
+
+
+@app.delete("/api/admin/builds/<int:bid>")
+@admin_required
+def admin_delete_build(bid):
+    db = get_db()
+    row = db.execute("SELECT * FROM builds WHERE id=?", (bid,)).fetchone()
+    if row is None:
+        return jsonify(error="not_found"), 404
+    drop_source(row)
+    db.execute("DELETE FROM builds WHERE id=?", (bid,))
+    db.commit()
+    return jsonify(ok=True)
+
+
+def build_worker_required(fn):
+    """Chỉ GitHub Actions (biết BUILD_SECRET + job_id) được gọi các endpoint /api/build/*."""
+
+    @wraps(fn)
+    def wrapper(job_id, *args, **kwargs):
+        if not BUILD_ENABLED:
+            return jsonify(error="build_disabled"), 503
+        ip = request.remote_addr or "?"
+        now = time.time()
+        recent = [t for t in _fails.get("w" + ip, []) if now - t < 300]
+        _fails["w" + ip] = recent
+        if len(recent) >= 20:
+            return jsonify(error="too_many_attempts"), 429
+        secret = request.headers.get("X-Build-Secret", "")
+        if not secrets.compare_digest(secret.encode("utf-8"), BUILD_SECRET.encode("utf-8")):
+            recent.append(now)
+            return jsonify(error="unauthorized"), 401
+        row = get_db().execute("SELECT * FROM builds WHERE job_id=?", (job_id,)).fetchone()
+        if row is None:
+            return jsonify(error="job_not_found"), 404
+        g.build = row
+        return fn(job_id, *args, **kwargs)
+
+    return wrapper
+
+
+@app.get("/api/build/<job_id>/source")
+@build_worker_required
+def build_source(job_id):
+    row = g.build
+    p = source_path(row)
+    if row["status"] not in ("queued", "building") or not p or not os.path.isfile(p):
+        return jsonify(error="gone"), 410
+    return send_file(p, as_attachment=True, download_name="fc_autobuy.py", mimetype="text/x-python")
+
+
+@app.post("/api/build/<job_id>/status")
+@build_worker_required
+def build_status(job_id):
+    row = g.build
+    data = request.form if request.form else (request.get_json(silent=True) or {})
+    status = (data.get("status") or "").strip()
+    if status not in ("building", "failed"):
+        return jsonify(error="bad_status"), 400
+    if row["status"] == "done":
+        return jsonify(ok=True)
+    message = (data.get("message") or "").strip()[:500] or None
+    log_url = (data.get("log_url") or "").strip()[:500] or row["log_url"]
+    if log_url and not log_url.startswith("https://github.com/"):
+        log_url = row["log_url"]
+    db = get_db()
+    db.execute(
+        "UPDATE builds SET status=?, message=?, log_url=?, updated_at=? WHERE id=?",
+        (status, message, log_url, time.time(), row["id"]),
+    )
+    db.commit()
+    return jsonify(ok=True)
+
+
+@app.post("/api/build/<job_id>/result")
+@build_worker_required
+def build_result(job_id):
+    row = g.build
+    if row["status"] == "done":  # GitHub gửi lại sau khi mất mạng giữa chừng
+        return jsonify(ok=True, already=True)
+    f = request.files.get("file")
+    if f is None:
+        return jsonify(error="no_file"), 400
+    db = get_db()
+    res, err = create_release(db, f.save, f"FCAutoBuy_{row['version']}.exe", row["version"], row["notes"] or "", row["mandatory"])
+    if err:
+        resp, code = err
+        msg = (resp.get_json() or {}).get("message") or "Không đăng được bản phát hành."
+        db.execute(
+            "UPDATE builds SET status='failed', message=?, updated_at=? WHERE id=?", (msg, time.time(), row["id"])
+        )
+        db.commit()
+        return err
+    db.execute(
+        "UPDATE builds SET status='done', message=NULL, release_id=?, updated_at=? WHERE id=?",
+        (res["id"], time.time(), row["id"]),
+    )
+    db.commit()
+    drop_source(row)
+    return jsonify(ok=True, version=res["version"])
 
 
 # ------------------------------------------------------------------ pages

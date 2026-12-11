@@ -210,12 +210,13 @@ dialog::backdrop{background:rgba(10,12,18,.55)}
         <form class="card pad" id="upForm">
           <h2>Đăng bản cập nhật mới</h2>
           <div class="drop" id="drop" tabindex="0" role="button" aria-label="Chọn file cập nhật">
-            <div id="dropText">Kéo thả file <b>.exe</b> vào đây<br>hoặc bấm để chọn file</div>
+            <div id="dropText">Kéo thả file <b>.py</b> (tự build .exe) hoặc <b>.exe</b> vào đây<br>hoặc bấm để chọn file</div>
           </div>
-          <input type="file" id="file" class="hidden">
+          <input type="file" id="file" class="hidden" accept=".py,.exe">
+          <div class="sub" id="modeHint" style="margin-top:8px"></div>
           <label for="ver">Số phiên bản</label>
           <input id="ver" class="in" placeholder="vd. 1.0.1" required pattern="v?\d+(\.\d+)*">
-          <div class="sub" style="margin-top:4px">Phải lớn hơn <code>APP_VERSION</code> trong bản đang chạy ở máy khách.</div>
+          <div class="sub" style="margin-top:4px" id="verHint">Phải lớn hơn bản đã phát hành mới nhất. Với file .py, server tự ghi số này vào <code>APP_VERSION</code> khi build.</div>
           <label for="notes">Có gì mới (hiện cho khách xem)</label>
           <textarea id="notes" class="in" placeholder="- Sửa lỗi mua tự động&#10;- Thêm lọc theo giá"></textarea>
           <label class="check"><input type="checkbox" id="mand"> <span>Bắt buộc cập nhật<br><span class="sub">Khách không thể bỏ qua, không cập nhật thì không mở được app.</span></span></label>
@@ -224,7 +225,8 @@ dialog::backdrop{background:rgba(10,12,18,.55)}
         </form>
 
         <div>
-          <div class="card" id="relCard"></div>
+          <div class="card hidden" id="buildCard"></div>
+          <div class="card" id="relCard" style="margin-top:16px"></div>
           <div class="card pad" style="margin-top:16px">
             <h2 style="margin-bottom:2px">Khách đang dùng phiên bản nào</h2>
             <div class="sub">Tính trên các key đã kích hoạt (app báo phiên bản mỗi lần mở).</div>
@@ -247,7 +249,7 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt
 
 let TOKEN = "";
 try { TOKEN = localStorage.getItem("fc_admin_token") || ""; } catch(e) {}
-const S = { tab:"keys", filter:"all", q:"", keys:[], releases:[] };
+const S = { tab:"keys", filter:"all", q:"", keys:[], releases:[], builds:[], buildEnabled:true };
 
 const STATUS = {
   active:  {label:"Đang hoạt động"},
@@ -259,7 +261,7 @@ const STATUS = {
 /* ---------- helpers ---------- */
 function toast(msg){
   const t = $("#toast"); t.textContent = msg; t.classList.add("show");
-  clearTimeout(toast._t); toast._t = setTimeout(()=>t.classList.remove("show"), 2200);
+  clearTimeout(toast._t); toast._t = setTimeout(()=>t.classList.remove("show"), Math.min(9000, Math.max(2200, String(msg).length*70)));
 }
 async function copyText(text){
   try { await navigator.clipboard.writeText(text); }
@@ -355,9 +357,10 @@ async function enter(){
 }
 async function loadAll(){
   try {
-    const [k, r] = await Promise.all([api("GET","/api/admin/keys"), api("GET","/api/admin/releases")]);
-    S.keys = k; S.releases = r;
+    const [k, r, b] = await Promise.all([api("GET","/api/admin/keys"), api("GET","/api/admin/releases"), api("GET","/api/admin/builds")]);
+    S.keys = k; S.releases = r; S.builds = b;
     renderAll();
+    pollBuilds();
   } catch(e){ toast(e.message); }
 }
 $("#refresh").onclick = async () => { await loadAll(); toast("Đã làm mới"); };
@@ -371,7 +374,7 @@ $$(".tab").forEach(b => b.onclick = () => {
 });
 
 /* ---------- keys: render ---------- */
-function renderAll(){ renderStats(); renderKeys(); renderReleases(); renderVdist(); }
+function renderAll(){ renderStats(); renderKeys(); renderBuilds(); renderReleases(); renderVdist(); }
 
 function renderStats(){
   const c = {all:S.keys.length, active:0, inactive:0, locked:0, expired:0};
@@ -504,7 +507,7 @@ $("#newKey").onclick = async () => {
 /* ---------- releases ---------- */
 function renderReleases(){
   const card = $("#relCard");
-  if(!S.releases.length){ card.innerHTML = `<div class="empty">Chưa có bản cập nhật nào.<br>Tải file .exe lên ở khung bên trái.</div>`; return; }
+  if(!S.releases.length){ card.innerHTML = `<div class="empty">Chưa có bản cập nhật nào.<br>Tải file .py (hoặc .exe) lên ở khung bên trái.</div>`; return; }
   const latestId = (S.releases.find(r=>r.published)||{}).id;
   card.innerHTML = S.releases.map(r => `
     <div class="rel" data-id="${r.id}">
@@ -538,6 +541,65 @@ $("#relCard").addEventListener("click", async e => {
   }catch(err){ toast(err.message); }
 });
 
+/* ---------- builds (.py -> .exe) ---------- */
+const BSTATUS = {
+  queued:  {label:"Đang xếp hàng", cls:"inactive"},
+  building:{label:"Đang build…",  cls:"new"},
+  failed:  {label:"Build lỗi",    cls:"locked"},
+};
+function renderBuilds(){
+  const card = $("#buildCard");
+  const rows = S.builds.filter(b => b.status !== "done");
+  card.classList.toggle("hidden", !rows.length);
+  if(!rows.length){ card.innerHTML = ""; return; }
+  card.innerHTML = rows.map(b => {
+    const st = BSTATUS[b.status] || BSTATUS.queued;
+    const active = b.status !== "failed";
+    return `
+    <div class="rel" data-bid="${b.id}">
+      <div class="main">
+        <div><span class="ver">v${esc(b.version)}</span><span class="badge ${st.cls}">${st.label}</span></div>
+        <p class="notes" style="color:var(--muted)">${active
+          ? "Máy Windows của GitHub đang build, thường mất 3–5 phút. Xong sẽ tự phát hành, không cần làm gì thêm."
+          : esc(b.message || "Build thất bại.")}</p>
+        <div class="chips"><span class="chip">${esc(b.filename)}</span><span class="chip">${ago(b.created_at)}</span>
+          ${b.log_url ? `<a class="chip" href="${esc(b.log_url)}" target="_blank" rel="noopener">Xem log trên GitHub ↗</a>` : ""}</div>
+      </div>
+      <div class="acts" style="flex-direction:column;align-items:stretch">
+        ${b.status==="failed" ? '<button class="btn sm" data-ba="retry">Build lại</button>' : ""}
+        <button class="btn sm danger" data-ba="del">${active ? "Huỷ" : "Xoá"}</button>
+      </div>
+    </div>`;
+  }).join("");
+}
+$("#buildCard").addEventListener("click", async e => {
+  const b = e.target.closest("[data-ba]"); if(!b) return;
+  const id = +b.closest(".rel").dataset.bid;
+  try{
+    if(b.dataset.ba==="retry"){ await api("POST",`/api/admin/builds/${id}/retry`); toast("Đã gửi lại yêu cầu build"); }
+    if(b.dataset.ba==="del"){
+      if(!await confirmBox("Xoá lượt build?", "Lượt build này sẽ bị bỏ khỏi danh sách (nếu GitHub đang build dở, kết quả sẽ bị từ chối).", "Xoá")) return;
+      await api("DELETE",`/api/admin/builds/${id}`); toast("Đã xoá");
+    }
+    await loadAll();
+  }catch(err){ toast(err.message); }
+});
+let pollTimer = null;
+function pollBuilds(){
+  clearTimeout(pollTimer);
+  if(!S.builds.some(b => b.status==="queued" || b.status==="building")) return;
+  pollTimer = setTimeout(async () => {
+    try{
+      const before = S.builds.filter(b => b.status==="queued" || b.status==="building").map(b=>b.id);
+      const nb = await api("GET","/api/admin/builds");
+      const finished = before.filter(id => { const n = nb.find(x=>x.id===id); return !n || n.status==="done"; });
+      S.builds = nb;
+      if(finished.length){ toast("Build xong, đã phát hành bản mới"); await loadAll(); return; }
+      renderBuilds(); pollBuilds();
+    }catch(e){ pollBuilds(); }
+  }, 6000);
+}
+
 function renderVdist(){
   const c = {};
   S.keys.filter(k=>k.activated_at).forEach(k => { const v = k.app_version || "chưa rõ"; c[v]=(c[v]||0)+1; });
@@ -550,7 +612,10 @@ let picked = null;
 const drop = $("#drop"), fileIn = $("#file");
 function pick(f){
   picked = f;
-  $("#dropText").innerHTML = f ? `<b>${esc(f.name)}</b><br>${fmtSize(f.size)}` : "Kéo thả file <b>.exe</b> vào đây<br>hoặc bấm để chọn file";
+  $("#dropText").innerHTML = f ? `<b>${esc(f.name)}</b><br>${fmtSize(f.size)}` : "Kéo thả file <b>.py</b> (tự build .exe) hoặc <b>.exe</b> vào đây<br>hoặc bấm để chọn file";
+  const isPy = !!f && /\.py$/i.test(f.name);
+  $("#modeHint").textContent = !f ? "" : isPy ? "Server sẽ tự build .exe từ file .py này rồi phát hành (khoảng 3–5 phút)." : "File .exe sẽ được phát hành ngay.";
+  $("#upBtn").textContent = isPy ? "Build & phát hành" : "Tải lên & phát hành";
 }
 drop.onclick = () => fileIn.click();
 drop.onkeydown = e => { if(e.key==="Enter"||e.key===" "){ e.preventDefault(); fileIn.click(); } };
@@ -562,24 +627,25 @@ drop.addEventListener("drop", e => { if(e.dataTransfer.files[0]) pick(e.dataTran
 $("#upForm").addEventListener("submit", e => {
   e.preventDefault();
   if(!picked) return toast("Chưa chọn file cập nhật.");
+  const isPy = /\.py$/i.test(picked.name);
   const fd = new FormData();
   fd.append("file", picked); fd.append("version", $("#ver").value.trim());
   fd.append("notes", $("#notes").value); fd.append("mandatory", $("#mand").checked ? "1" : "0");
   const btn = $("#upBtn"), prog = $("#prog"), bar = $("i", prog);
   btn.disabled = true; prog.classList.remove("hidden"); bar.style.width = "0";
   const xhr = new XMLHttpRequest();
-  xhr.open("POST","/api/admin/releases"); xhr.setRequestHeader("X-Admin-Token", TOKEN);
+  xhr.open("POST", isPy ? "/api/admin/builds" : "/api/admin/releases"); xhr.setRequestHeader("X-Admin-Token", TOKEN);
   xhr.upload.onprogress = ev => { if(ev.lengthComputable){ const p = Math.round(ev.loaded/ev.total*100); bar.style.width = p+"%"; btn.textContent = `Đang tải lên… ${p}%`; } };
   xhr.onload = async () => {
     let d = {}; try{ d = JSON.parse(xhr.responseText); }catch(_){}
-    btn.disabled = false; btn.textContent = "Tải lên & phát hành"; prog.classList.add("hidden");
+    btn.disabled = false; btn.textContent = isPy ? "Build & phát hành" : "Tải lên & phát hành"; prog.classList.add("hidden");
     if(xhr.status===401){ logout(true); return; }
     if(xhr.status>=200 && xhr.status<300){
-      toast(`Đã phát hành v${d.version}`); pick(null); fileIn.value=""; $("#ver").value=""; $("#notes").value=""; $("#mand").checked=false;
+      toast(isPy ? `Đã gửi build v${d.version}, chờ vài phút` : `Đã phát hành v${d.version}`); pick(null); fileIn.value=""; $("#ver").value=""; $("#notes").value=""; $("#mand").checked=false;
       await loadAll();
     } else toast(d.message || d.error || ("Lỗi "+xhr.status));
   };
-  xhr.onerror = () => { btn.disabled=false; btn.textContent="Tải lên & phát hành"; prog.classList.add("hidden"); toast("Mất kết nối khi tải lên."); };
+  xhr.onerror = () => { btn.disabled=false; btn.textContent = isPy ? "Build & phát hành" : "Tải lên & phát hành"; prog.classList.add("hidden"); toast("Mất kết nối khi tải lên."); };
   xhr.send(fd);
 });
 
