@@ -92,6 +92,10 @@ def init_db():
     cols = [r[1] for r in conn.execute("PRAGMA table_info(licenses)").fetchall()]
     if "app_version" not in cols:
         conn.execute("ALTER TABLE licenses ADD COLUMN app_version TEXT")
+    # Thời hạn chính xác tới từng giây (cột days cũ giữ lại cho tương thích).
+    if "duration" not in cols:
+        conn.execute("ALTER TABLE licenses ADD COLUMN duration INTEGER")
+    conn.execute("UPDATE licenses SET duration = days * 86400 WHERE duration IS NULL")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS releases (
@@ -130,6 +134,25 @@ def vkey(version):
     return tuple(nums)
 
 
+MAX_DURATION = 3650 * 86400
+
+
+def read_duration(data, default_days=None):
+    """Đọc days/hours/minutes/seconds từ JSON -> tổng số giây (có thể âm). None nếu sai định dạng."""
+    keys = ("days", "hours", "minutes", "seconds")
+    if not any(k in data for k in keys):
+        return None if default_days is None else default_days * 86400
+    try:
+        d, h, m, sec = (int(data.get(k) or 0) for k in keys)
+    except (TypeError, ValueError):
+        return None
+    return d * 86400 + h * 3600 + m * 60 + sec
+
+
+def row_duration(row):
+    return row["duration"] if row["duration"] is not None else row["days"] * 86400
+
+
 def license_status(row, now=None):
     now = now or time.time()
     if row["revoked"]:
@@ -144,9 +167,9 @@ def license_status(row, now=None):
 def key_to_dict(row, now):
     d = dict(row)
     d["status"] = license_status(row, now)
-    d["days_left"] = (
-        max(0.0, (row["expires_at"] - now) / 86400) if row["expires_at"] else None
-    )
+    d["duration"] = row_duration(row)
+    d["seconds_left"] = max(0.0, row["expires_at"] - now) if row["expires_at"] else None
+    d["days_left"] = d["seconds_left"] / 86400 if d["seconds_left"] is not None else None
     return d
 
 
@@ -228,13 +251,13 @@ def api_check():
 
     # Lần đầu kích hoạt: gắn hwid + bắt đầu tính hạn dùng từ bây giờ
     if row["activated_at"] is None:
-        expires_at = now + row["days"] * 86400
+        expires_at = now + row_duration(row)
         db.execute(
             "UPDATE licenses SET activated_at=?, expires_at=?, hwid=?, last_seen_at=?, app_version=? WHERE lkey=?",
             (now, expires_at, hwid, now, app_version, key),
         )
         db.commit()
-        return jsonify(status="ok", activated=True, expires_at=expires_at, days_left=row["days"])
+        return jsonify(status="ok", activated=True, expires_at=expires_at, days_left=row_duration(row) / 86400)
 
     # Đã kích hoạt trước đó: kiểm tra đúng máy
     # (hwid=NULL do admin "gỡ khoá máy" -> cho kích hoạt lại trên máy mới)
@@ -327,13 +350,15 @@ def admin_ping():
 @admin_required
 def admin_create_key():
     data = request.get_json(silent=True) or {}
+    total = read_duration(data, default_days=30)
     try:
-        days = int(data.get("days", 30))
         count = int(data.get("count", 1))
     except (TypeError, ValueError):
         return jsonify(error="bad_number"), 400
-    if not 1 <= days <= 3650:
-        return jsonify(error="days_out_of_range"), 400
+    if total is None:
+        return jsonify(error="bad_number", message="Thời hạn phải là số nguyên."), 400
+    if not 1 <= total <= MAX_DURATION:
+        return jsonify(error="duration_out_of_range", message="Thời hạn phải từ 1 giây đến 3650 ngày."), 400
     if not 1 <= count <= 100:
         return jsonify(error="count_out_of_range"), 400
     customer = (data.get("customer") or "").strip()[:120]
@@ -344,14 +369,14 @@ def admin_create_key():
         k = gen_key()
         try:
             db.execute(
-                "INSERT INTO licenses (lkey, customer, days, created_at) VALUES (?, ?, ?, ?)",
-                (k, customer, days, now),
+                "INSERT INTO licenses (lkey, customer, days, duration, created_at) VALUES (?, ?, ?, ?, ?)",
+                (k, customer, max(1, -(-total // 86400)), total, now),
             )
             keys.append(k)
         except sqlite3.IntegrityError:
             continue  # trùng key (cực hiếm) -> sinh key khác
     db.commit()
-    return jsonify(key=keys[0], keys=keys, days=days, customer=customer)
+    return jsonify(key=keys[0], keys=keys, duration=total, days=total / 86400, customer=customer)
 
 
 @app.get("/api/admin/keys")
@@ -398,29 +423,31 @@ def admin_unrevoke(key):
 @app.post("/api/admin/keys/<key>/extend")
 @admin_required
 def admin_extend(key):
-    """Gia hạn thêm N ngày. Nếu key chưa kích hoạt thì cộng vào 'days' gốc,
-    nếu đã kích hoạt thì cộng thêm vào expires_at hiện tại (hoặc từ bây giờ nếu đã hết hạn)."""
+    """Cộng (hoặc trừ, nếu số âm) thời gian theo ngày/giờ/phút/giây. Key chưa kích hoạt thì đổi
+    thời hạn gốc; đã kích hoạt thì dời ngày hết hạn (key đã hết hạn thì cộng tính từ bây giờ)."""
     data = request.get_json(silent=True) or {}
-    try:
-        add_days = int(data.get("days", 0))
-    except (TypeError, ValueError):
-        return jsonify(error="bad_number"), 400
-    if add_days == 0 or abs(add_days) > 3650:
-        return jsonify(error="days_out_of_range"), 400
+    add = read_duration(data)
+    if add is None:
+        return jsonify(error="bad_number", message="Thời gian phải là số nguyên."), 400
+    if add == 0 or abs(add) > MAX_DURATION:
+        return jsonify(error="duration_out_of_range", message="Thời gian phải khác 0 và không quá 3650 ngày."), 400
     db = get_db()
     row = db.execute("SELECT * FROM licenses WHERE lkey=?", (key.upper(),)).fetchone()
     if row is None:
         return jsonify(error="not_found"), 404
     if row["activated_at"] is None:
-        new_days = row["days"] + add_days
-        if new_days < 1:
-            return jsonify(error="days_out_of_range"), 400
-        db.execute("UPDATE licenses SET days=? WHERE lkey=?", (new_days, key.upper()))
+        new_total = row_duration(row) + add
+        if not 1 <= new_total <= MAX_DURATION:
+            return jsonify(error="duration_out_of_range", message="Thời hạn sau khi chỉnh phải từ 1 giây đến 3650 ngày."), 400
+        db.execute(
+            "UPDATE licenses SET duration=?, days=? WHERE lkey=?",
+            (new_total, max(1, -(-new_total // 86400)), key.upper()),
+        )
     else:
         base = row["expires_at"] if row["expires_at"] else time.time()
-        if add_days > 0:
-            base = max(base, time.time())  # key đã hết hạn -> tính từ bây giờ
-        db.execute("UPDATE licenses SET expires_at=? WHERE lkey=?", (base + add_days * 86400, key.upper()))
+        if add > 0:
+            base = max(base, time.time())
+        db.execute("UPDATE licenses SET expires_at=? WHERE lkey=?", (base + add, key.upper()))
     db.commit()
     return jsonify(ok=True)
 

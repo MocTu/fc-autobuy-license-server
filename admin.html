@@ -126,6 +126,8 @@ dialog::backdrop{background:rgba(10,12,18,.55)}
 .chipbtn:hover,.chipbtn.on{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
 .keylist{background:var(--surface2);border-radius:8px;padding:10px 12px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;max-height:220px;overflow:auto;white-space:pre;margin-top:10px;user-select:all}
 .row2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.dur{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.dur label{margin:0 0 4px;font-weight:500;color:var(--muted)}
 
 /* login */
 .login{min-height:100vh;display:grid;place-items:center;padding:16px}
@@ -276,6 +278,21 @@ function ago(ts){
   if(s < 86400) return Math.round(s/3600)+" giờ trước";
   return Math.round(s/86400)+" ngày trước";
 }
+function fmtDur(sec, maxUnits=4){
+  sec = Math.max(0, Math.floor(sec));
+  const u = [["ngày",86400],["giờ",3600],["phút",60],["giây",1]], out = [];
+  for(const [n,v] of u){ const q = Math.floor(sec/v); sec -= q*v; if(q) out.push(q+" "+n); }
+  return out.length ? out.slice(0,maxUnits).join(" ") : "0 giây";
+}
+const durFields = (d=30,h=0,m=0,s=0) => `<div class="dur">
+  <div><label for="du_d">Ngày</label><input id="du_d" class="in" type="number" min="0" value="${d}"></div>
+  <div><label for="du_h">Giờ</label><input id="du_h" class="in" type="number" min="0" value="${h}"></div>
+  <div><label for="du_m">Phút</label><input id="du_m" class="in" type="number" min="0" value="${m}"></div>
+  <div><label for="du_s">Giây</label><input id="du_s" class="in" type="number" min="0" value="${s}"></div></div>`;
+const readDur = () => ({days:parseInt($("#du_d").value)||0, hours:parseInt($("#du_h").value)||0, minutes:parseInt($("#du_m").value)||0, seconds:parseInt($("#du_s").value)||0});
+const durTotal = v => v.days*86400+v.hours*3600+v.minutes*60+v.seconds;
+function setDur(d,h=0,m=0,s=0){ $("#du_d").value=d; $("#du_h").value=h; $("#du_m").value=m; $("#du_s").value=s; }
+
 function fmtSize(b){ return b>=1048576 ? (b/1048576).toFixed(1)+" MB" : Math.max(1,Math.round(b/1024))+" KB"; }
 
 async function api(method, path, body){
@@ -366,13 +383,11 @@ function renderStats(){
 }
 
 function expiryCell(k){
-  if(k.status==="inactive") return `${k.days} ngày<div class="sub">tính từ lúc kích hoạt</div>`;
-  const left = k.days_left;
-  const d = Math.ceil(left || 0);
+  if(k.status==="inactive") return `${fmtDur(k.duration)}<div class="sub">tính từ lúc kích hoạt</div>`;
+  const left = k.seconds_left || 0;
   let line;
-  if(k.status==="expired") line = `<span class="warn-text">Đã hết hạn</span>`;
-  else if(k.status==="locked" && left===0) line = `<span class="warn-text">Đã hết hạn</span>`;
-  else line = `<span class="${d<=3?"warn-text":""}">Còn ${d} ngày</span>`;
+  if(left<=0 || k.status==="expired") line = `<span class="warn-text">Đã hết hạn</span>`;
+  else line = `<span class="${left<=3*86400?"warn-text":""}">Còn ${fmtDur(left, left>=86400?3:4)}</span>`;
   return `${line}<div class="sub">đến ${fmtDate(k.expires_at)}</div>`;
 }
 
@@ -444,13 +459,16 @@ $("#keyRows").addEventListener("click", async e => {
       await api("DELETE",`/api/admin/keys/${key}`); toast("Đã xóa key");
     } else if(act==="extend"){
       const v = await modal({title:"Gia hạn key", ok:"Áp dụng", body:`
-        <p class="sub" style="margin:6px 0 0">${k.status==="inactive" ? "Key chưa kích hoạt: cộng vào số ngày gốc." : "Cộng thêm vào ngày hết hạn hiện tại (key đã hết hạn thì tính từ hôm nay)."}</p>
-        <label for="xd">Số ngày (nhập số âm để giảm)</label><input id="xd" class="in" type="number" value="30" step="1" required>
-        <div class="chipsrow">${[7,30,90,365].map(n=>`<button type="button" class="chipbtn" data-n="${n}">+${n}</button>`).join("")}</div>`,
-        onOpen:d=>{ $$(".chipbtn",d).forEach(c=>c.onclick=()=>$("#xd").value=c.dataset.n); $("#xd").select(); },
-        getValues:()=>parseInt($("#xd").value,10)});
+        <p class="sub" style="margin:6px 0 0">${k.status==="inactive" ? "Key chưa kích hoạt: chỉnh thời hạn gốc." : "Dời ngày hết hạn hiện tại (key đã hết hạn thì tính từ bây giờ)."}</p>
+        <label for="xs">Thao tác</label>
+        <select id="xs" class="in"><option value="1">Cộng thêm</option><option value="-1">Giảm bớt</option></select>
+        <label style="margin-top:12px">Thời gian</label>${durFields(0,0,0,0)}
+        <div class="chipsrow">${[7,30,90,365].map(n=>`<button type="button" class="chipbtn" data-n="${n}">${n} ngày</button>`).join("")}</div>`,
+        onOpen:d=>{ $$(".chipbtn",d).forEach(c=>c.onclick=()=>setDur(c.dataset.n)); $("#du_d").focus(); },
+        getValues:()=>{ const x=readDur(), sg=parseInt($("#xs").value,10); return Object.fromEntries(Object.entries(x).map(([a,b])=>[a,b*sg])); }});
       if(!v) return;
-      await api("POST",`/api/admin/keys/${key}/extend`,{days:v}); toast("Đã cập nhật thời hạn");
+      if(!durTotal(v)) return toast("Hãy nhập thời gian khác 0.");
+      await api("POST",`/api/admin/keys/${key}/extend`,v); toast("Đã cập nhật thời hạn");
     } else if(act==="rename"){
       const v = await modal({title:"Sửa tên khách", ok:"Lưu", body:`<label for="cn">Tên khách / ghi chú</label><input id="cn" class="in" value="${esc(k.customer||"")}" maxlength="120">`,
         onOpen:()=>$("#cn").select(), getValues:()=>$("#cn").value});
@@ -463,22 +481,22 @@ $("#keyRows").addEventListener("click", async e => {
 
 $("#newKey").onclick = async () => {
   const v = await modal({title:"Tạo key mới", ok:"Tạo key", body:`
-    <label for="nd">Thời hạn (ngày)</label>
-    <input id="nd" class="in" type="number" min="1" max="3650" value="30" required>
-    <div class="chipsrow">${[7,30,90,180,365].map(n=>`<button type="button" class="chipbtn" data-n="${n}">${n} ngày</button>`).join("")}</div>
+    <label style="margin-top:0">Thời hạn</label>${durFields(30,0,0,0)}
+    <div class="chipsrow">${[1,7,30,90,180,365].map(n=>`<button type="button" class="chipbtn" data-n="${n}">${n} ngày</button>`).join("")}</div>
     <div class="row2">
       <div><label for="nc">Tên khách / ghi chú</label><input id="nc" class="in" maxlength="120" placeholder="vd. Nguyễn Văn A"></div>
       <div><label for="nq">Số lượng</label><input id="nq" class="in" type="number" min="1" max="100" value="1" required></div>
     </div>
     <div class="sub" style="margin-top:10px">Hạn dùng chỉ bắt đầu tính khi khách kích hoạt lần đầu.</div>`,
-    onOpen:d=>$$(".chipbtn",d).forEach(c=>c.onclick=()=>$("#nd").value=c.dataset.n),
-    getValues:()=>({days:parseInt($("#nd").value,10), customer:$("#nc").value, count:parseInt($("#nq").value,10)})});
+    onOpen:d=>$$(".chipbtn",d).forEach(c=>c.onclick=()=>setDur(c.dataset.n)),
+    getValues:()=>({...readDur(), customer:$("#nc").value, count:parseInt($("#nq").value,10)})});
   if(!v) return;
+  if(durTotal(v)<=0) return toast("Hãy nhập thời hạn lớn hơn 0.");
   try {
     const r = await api("POST","/api/admin/keys", v);
     await loadAll();
     const text = r.keys.join("\n");
-    await modal({title:`Đã tạo ${r.keys.length} key`, ok:"Copy tất cả", cancel:"Đóng", body:`<div class="sub" style="margin-top:6px">${r.days} ngày${r.customer?` · ${esc(r.customer)}`:""}</div><div class="keylist">${esc(text)}</div>`,
+    await modal({title:`Đã tạo ${r.keys.length} key`, ok:"Copy tất cả", cancel:"Đóng", body:`<div class="sub" style="margin-top:6px">${fmtDur(r.duration)}${r.customer?` · ${esc(r.customer)}`:""}</div><div class="keylist">${esc(text)}</div>`,
       getValues:()=>{copyText(text); return true;}});
   } catch(err){ toast(err.message); }
 };
