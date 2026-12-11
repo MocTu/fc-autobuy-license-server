@@ -1,0 +1,576 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>FC AutoBuy · Quản lý bản quyền</title>
+<style>
+:root{
+  --bg:#f5f6f8; --surface:#fff; --surface2:#f0f2f5; --border:#e2e5ea; --text:#1b1f27; --muted:#667085;
+  --accent:#3b5bdb; --accent-ink:#fff; --accent-soft:#e7ecff;
+  --ok:#0f7b45; --ok-bg:#e3f6ec; --warn:#9a5b00; --warn-bg:#fff1d6; --bad:#b42318; --bad-bg:#fde8e6; --idle:#475467; --idle-bg:#eaecf0;
+  --shadow:0 1px 2px rgba(16,24,40,.06),0 1px 3px rgba(16,24,40,.08);
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:#0f1218; --surface:#171b23; --surface2:#1e232d; --border:#2a303c; --text:#e8eaef; --muted:#98a2b3;
+    --accent:#7c93ff; --accent-ink:#0b0e14; --accent-soft:#222a4a;
+    --ok:#4ade80; --ok-bg:#12301f; --warn:#fbbf24; --warn-bg:#3a2a08; --bad:#ff8a80; --bad-bg:#3d1714; --idle:#b0b8c6; --idle-bg:#262c37;
+    --shadow:none; color-scheme: dark;
+  }
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+button,input,textarea,select{font:inherit;color:inherit}
+.hidden{display:none!important}
+.wrap{max-width:1180px;margin:0 auto;padding:0 16px}
+
+/* header */
+header{background:var(--surface);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:5}
+.bar{display:flex;align-items:center;gap:16px;height:56px}
+.brand{font-weight:650;font-size:15px;white-space:nowrap}
+.brand small{color:var(--muted);font-weight:500;margin-left:6px}
+.tabs{display:flex;gap:4px;margin-left:8px}
+.tab{white-space:nowrap;background:none;border:0;padding:8px 12px;border-radius:8px;cursor:pointer;color:var(--muted);font-weight:550}
+.tab[aria-selected=true]{background:var(--accent-soft);color:var(--accent)}
+.tab:hover{color:var(--text)}
+.spacer{flex:1}
+
+/* buttons */
+.btn{border:1px solid var(--border);background:var(--surface);padding:7px 12px;border-radius:8px;cursor:pointer;font-weight:550;white-space:nowrap}
+.btn:hover{background:var(--surface2)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+.btn.primary:hover{filter:brightness(1.08)}
+.btn.danger{color:var(--bad)}
+.btn.danger.solid{background:var(--bad);border-color:var(--bad);color:#fff}
+.btn.sm{padding:4px 9px;font-size:12.5px;border-radius:7px}
+.btn:disabled{opacity:.55;cursor:not-allowed}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+/* stats */
+main.wrap{padding:20px 16px 60px}
+.stats{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-bottom:16px}
+.stat{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:12px 14px;text-align:left;cursor:pointer;box-shadow:var(--shadow)}
+.stat:hover{border-color:var(--accent)}
+.stat[aria-pressed=true]{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.stat .n{font-size:26px;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums}
+.stat .l{color:var(--muted);font-size:12.5px;margin-top:2px;display:flex;align-items:center;gap:6px}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block}
+.dot.active{background:var(--ok)} .dot.inactive{background:var(--idle)} .dot.locked{background:var(--bad)} .dot.expired{background:var(--warn)} .dot.all{background:var(--accent)}
+
+/* toolbar */
+.toolbar{display:flex;gap:10px;margin-bottom:12px;align-items:center;flex-wrap:wrap}
+.search{flex:1;min-width:200px;padding:8px 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface)}
+
+/* table */
+.card{background:var(--surface);border:1px solid var(--border);border-radius:12px;box-shadow:var(--shadow)}
+.tablewrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;min-width:860px}
+th{font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);text-align:left;font-weight:600;padding:10px 12px;border-bottom:1px solid var(--border);white-space:nowrap}
+td{padding:10px 12px;border-bottom:1px solid var(--border);vertical-align:middle}
+tr:last-child td{border-bottom:0}
+tbody tr:hover{background:var(--surface2)}
+.key{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.copy{border:0;background:none;cursor:pointer;color:var(--muted);padding:2px 4px;border-radius:5px;font-size:12px}
+.copy:hover{background:var(--surface2);color:var(--text)}
+.badge{display:inline-block;padding:2px 9px;border-radius:99px;font-size:12px;font-weight:600;white-space:nowrap}
+.badge.active{background:var(--ok-bg);color:var(--ok)}
+.badge.inactive{background:var(--idle-bg);color:var(--idle)}
+.badge.locked{background:var(--bad-bg);color:var(--bad)}
+.badge.expired{background:var(--warn-bg);color:var(--warn)}
+.badge.new{background:var(--accent-soft);color:var(--accent)}
+.sub{color:var(--muted);font-size:12.5px}
+.warn-text{color:var(--warn);font-weight:600}
+.acts{display:flex;gap:6px;justify-content:flex-end;flex-wrap:nowrap}
+.menu{position:relative}
+.menu-pop{position:fixed;background:var(--surface);border:1px solid var(--border);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.18);min-width:190px;padding:4px;z-index:20}
+.menu-pop button{display:block;width:100%;text-align:left;background:none;border:0;padding:8px 10px;border-radius:7px;cursor:pointer}
+.menu-pop button:hover{background:var(--surface2)}
+.menu-pop .danger{color:var(--bad)}
+.empty{padding:40px 16px;text-align:center;color:var(--muted)}
+
+/* updates */
+.grid2{display:grid;grid-template-columns:minmax(300px,380px) 1fr;gap:16px;align-items:start}
+.pad{padding:16px}
+h2{font-size:15px;margin:0 0 12px}
+label{display:block;font-weight:600;font-size:12.5px;margin:12px 0 5px}
+.in{width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface);}
+textarea.in{resize:vertical;min-height:76px}
+.drop{border:1.5px dashed var(--border);border-radius:10px;padding:18px;text-align:center;color:var(--muted);cursor:pointer;background:var(--surface2)}
+.drop.over,.drop:hover{border-color:var(--accent);color:var(--text)}
+.drop b{color:var(--text);word-break:break-all}
+.check{display:flex;gap:8px;align-items:flex-start;font-weight:500;margin-top:14px}
+.check input{margin-top:3px}
+.progress{height:6px;border-radius:4px;background:var(--surface2);overflow:hidden;margin-top:12px}
+.progress i{display:block;height:100%;width:0;background:var(--accent);transition:width .15s}
+.rel{display:flex;gap:12px;align-items:flex-start;padding:14px 16px;border-bottom:1px solid var(--border)}
+.rel:last-child{border-bottom:0}
+.rel .main{flex:1;min-width:0}
+.rel .ver{font-weight:700;font-size:15px;margin-right:6px}
+.rel .notes{white-space:pre-wrap;margin:6px 0 0;color:var(--text)}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.chip{background:var(--surface2);border-radius:6px;padding:2px 8px;font-size:12px;color:var(--muted)}
+.vdist{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px}
+
+/* modal */
+dialog{border:1px solid var(--border);border-radius:14px;padding:0;background:var(--surface);color:var(--text);width:min(460px,calc(100vw - 32px));box-shadow:0 20px 60px rgba(0,0,0,.35)}
+dialog::backdrop{background:rgba(10,12,18,.55)}
+.m-head{padding:16px 18px 0;font-weight:650;font-size:16px}
+.m-body{padding:4px 18px 8px}
+.m-foot{padding:12px 18px 16px;display:flex;justify-content:flex-end;gap:8px}
+.chipsrow{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+.chipbtn{border:1px solid var(--border);background:var(--surface);border-radius:99px;padding:3px 11px;cursor:pointer;font-size:12.5px}
+.chipbtn:hover,.chipbtn.on{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
+.keylist{background:var(--surface2);border-radius:8px;padding:10px 12px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;max-height:220px;overflow:auto;white-space:pre;margin-top:10px;user-select:all}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+
+/* login */
+.login{min-height:100vh;display:grid;place-items:center;padding:16px}
+.login .card{width:min(380px,100%);padding:24px}
+.login h1{font-size:18px;margin:0 0 4px}
+.err{color:var(--bad);margin-top:10px;min-height:20px}
+
+#toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--text);color:var(--bg);padding:9px 16px;border-radius:10px;font-weight:550;opacity:0;pointer-events:none;transition:opacity .2s;z-index:50;max-width:calc(100vw - 32px)}
+#toast.show{opacity:1}
+
+@media (max-width: 860px){
+  .stats{grid-template-columns:repeat(2,1fr)}
+  .stat .n{font-size:22px}
+  .grid2{grid-template-columns:1fr}
+  .brand small{display:none}
+  .bar{height:auto;padding-top:10px;padding-bottom:8px;flex-wrap:wrap;gap:8px}
+  .tabs{order:3;width:100%;margin:0}
+  .tab{flex:1;text-align:center}
+  /* bảng -> thẻ trên điện thoại */
+  table{min-width:0}
+  thead{display:none}
+  tbody tr{display:block;padding:12px 14px;border-bottom:1px solid var(--border)}
+  td{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;border:0;padding:4px 0}
+  td::before{content:attr(data-label);color:var(--muted);font-size:12px;flex:none;min-width:78px;padding-top:2px}
+  td .v{text-align:right}
+  td.k::before,td.a::before{content:none}
+  td.a{padding-top:10px;justify-content:flex-end}
+}
+</style>
+</head>
+<body>
+
+<section id="login" class="login hidden">
+  <form class="card" id="loginForm" autocomplete="off">
+    <h1>FC AutoBuy</h1>
+    <div class="sub">Đăng nhập trang quản lý bản quyền</div>
+    <label for="tok">Mật khẩu quản trị (ADMIN_TOKEN)</label>
+    <input id="tok" class="in" type="password" required autofocus>
+    <div class="err" id="loginErr" role="alert"></div>
+    <button class="btn primary" style="width:100%;margin-top:6px" type="submit">Đăng nhập</button>
+  </form>
+</section>
+
+<div id="app" class="hidden">
+  <header>
+    <div class="wrap bar">
+      <div class="brand">FC AutoBuy<small>Quản lý bản quyền</small></div>
+      <nav class="tabs" role="tablist">
+        <button class="tab" role="tab" data-tab="keys" aria-selected="true">Key</button>
+        <button class="tab" role="tab" data-tab="updates" aria-selected="false">Bản cập nhật</button>
+      </nav>
+      <div class="spacer"></div>
+      <button class="btn sm" id="refresh" title="Tải lại dữ liệu">Làm mới</button>
+      <button class="btn sm" id="logout">Đăng xuất</button>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <!-- ================= KEYS ================= -->
+    <section id="pane-keys">
+      <div class="stats" id="stats"></div>
+      <div class="toolbar">
+        <input class="search" id="q" type="search" placeholder="Tìm key, tên khách, phiên bản…" aria-label="Tìm key">
+        <button class="btn primary" id="newKey">+ Tạo key</button>
+      </div>
+      <div class="card tablewrap">
+        <table>
+          <thead><tr>
+            <th>Key</th><th>Khách</th><th>Trạng thái</th><th>Thời hạn</th><th>Phiên bản</th><th>Máy · Online lần cuối</th><th></th>
+          </tr></thead>
+          <tbody id="keyRows"></tbody>
+        </table>
+        <div class="empty hidden" id="keyEmpty"></div>
+      </div>
+    </section>
+
+    <!-- ================= UPDATES ================= -->
+    <section id="pane-updates" class="hidden">
+      <div class="grid2">
+        <form class="card pad" id="upForm">
+          <h2>Đăng bản cập nhật mới</h2>
+          <div class="drop" id="drop" tabindex="0" role="button" aria-label="Chọn file cập nhật">
+            <div id="dropText">Kéo thả file <b>.exe</b> vào đây<br>hoặc bấm để chọn file</div>
+          </div>
+          <input type="file" id="file" class="hidden">
+          <label for="ver">Số phiên bản</label>
+          <input id="ver" class="in" placeholder="vd. 1.0.1" required pattern="v?\d+(\.\d+)*">
+          <div class="sub" style="margin-top:4px">Phải lớn hơn <code>APP_VERSION</code> trong bản đang chạy ở máy khách.</div>
+          <label for="notes">Có gì mới (hiện cho khách xem)</label>
+          <textarea id="notes" class="in" placeholder="- Sửa lỗi mua tự động&#10;- Thêm lọc theo giá"></textarea>
+          <label class="check"><input type="checkbox" id="mand"> <span>Bắt buộc cập nhật<br><span class="sub">Khách không thể bỏ qua, không cập nhật thì không mở được app.</span></span></label>
+          <div class="progress hidden" id="prog"><i></i></div>
+          <button class="btn primary" style="width:100%;margin-top:16px" id="upBtn" type="submit">Tải lên &amp; phát hành</button>
+        </form>
+
+        <div>
+          <div class="card" id="relCard"></div>
+          <div class="card pad" style="margin-top:16px">
+            <h2 style="margin-bottom:2px">Khách đang dùng phiên bản nào</h2>
+            <div class="sub">Tính trên các key đã kích hoạt (app báo phiên bản mỗi lần mở).</div>
+            <div class="vdist" id="vdist"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<dialog id="dlg"><form method="dialog" id="dlgForm"><div class="m-head" id="dlgTitle"></div><div class="m-body" id="dlgBody"></div><div class="m-foot" id="dlgFoot"></div></form></dialog>
+<div id="toast" role="status" aria-live="polite"></div>
+
+<script>
+"use strict";
+const $ = (s, r=document) => r.querySelector(s);
+const $$ = (s, r=document) => [...r.querySelectorAll(s)];
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+let TOKEN = "";
+try { TOKEN = localStorage.getItem("fc_admin_token") || ""; } catch(e) {}
+const S = { tab:"keys", filter:"all", q:"", keys:[], releases:[] };
+
+const STATUS = {
+  active:  {label:"Đang hoạt động"},
+  inactive:{label:"Chưa kích hoạt"},
+  locked:  {label:"Đã khóa"},
+  expired: {label:"Hết hạn"},
+};
+
+/* ---------- helpers ---------- */
+function toast(msg){
+  const t = $("#toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(toast._t); toast._t = setTimeout(()=>t.classList.remove("show"), 2200);
+}
+async function copyText(text){
+  try { await navigator.clipboard.writeText(text); }
+  catch(e){
+    const ta = document.createElement("textarea"); ta.value = text; document.body.appendChild(ta);
+    ta.select(); try{document.execCommand("copy");}catch(_){} ta.remove();
+  }
+  toast("Đã copy");
+}
+const fmtDate = ts => ts ? new Date(ts*1000).toLocaleString("vi-VN",{day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit"}) : "—";
+function ago(ts){
+  if(!ts) return "chưa từng";
+  const s = Date.now()/1000 - ts;
+  if(s < 90) return "vừa xong";
+  if(s < 3600) return Math.round(s/60)+" phút trước";
+  if(s < 86400) return Math.round(s/3600)+" giờ trước";
+  return Math.round(s/86400)+" ngày trước";
+}
+function fmtSize(b){ return b>=1048576 ? (b/1048576).toFixed(1)+" MB" : Math.max(1,Math.round(b/1024))+" KB"; }
+
+async function api(method, path, body){
+  const opt = {method, headers:{"X-Admin-Token":TOKEN}};
+  if(body instanceof FormData) opt.body = body;
+  else if(body !== undefined){ opt.headers["Content-Type"]="application/json"; opt.body = JSON.stringify(body); }
+  let res;
+  try { res = await fetch(path, opt); } catch(e){ throw new Error("Không kết nối được server."); }
+  let data = null; try { data = await res.json(); } catch(e){}
+  if(res.status === 401){ logout(true); throw new Error("Phiên đăng nhập hết hiệu lực."); }
+  if(!res.ok) throw new Error((data && (data.message || data.error)) || ("Lỗi "+res.status));
+  return data;
+}
+
+/* ---------- modal ---------- */
+function modal({title, body="", ok="OK", cancel="Hủy", danger=false, onOpen, getValues}){
+  return new Promise(resolve => {
+    const dlg = $("#dlg");
+    $("#dlgTitle").textContent = title;
+    $("#dlgBody").innerHTML = body;
+    $("#dlgFoot").innerHTML = (cancel ? `<button type="button" class="btn" data-r="cancel">${esc(cancel)}</button>` : "") +
+      `<button type="submit" class="btn ${danger?"danger solid":"primary"}" id="dlgOk">${esc(ok)}</button>`;
+    let done = false;
+    const finish = v => { if(done) return; done = true; dlg.close(); resolve(v); };
+    $("#dlgForm").onsubmit = e => { e.preventDefault(); finish(getValues ? getValues() : true); };
+    $("[data-r=cancel]", dlg)?.addEventListener("click", () => finish(null));
+    dlg.onclose = () => finish(null);
+    dlg.showModal();
+    onOpen && onOpen(dlg);
+  });
+}
+const confirmBox = (title, msg, ok, danger=true) => modal({title, body:`<p>${msg}</p>`, ok, danger});
+
+/* ---------- auth ---------- */
+function showLogin(msg){
+  $("#app").classList.add("hidden"); $("#login").classList.remove("hidden");
+  $("#loginErr").textContent = msg || ""; $("#tok").value = ""; $("#tok").focus();
+}
+function logout(silent){
+  TOKEN = ""; try{localStorage.removeItem("fc_admin_token");}catch(e){}
+  if(!silent) showLogin();
+  else showLogin("Phiên đăng nhập hết hiệu lực, hãy đăng nhập lại.");
+}
+$("#loginForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  TOKEN = $("#tok").value.trim();
+  try {
+    await api("GET","/api/admin/ping");
+    try{localStorage.setItem("fc_admin_token", TOKEN);}catch(_){}
+    enter();
+  } catch(err){
+    TOKEN = ""; $("#loginErr").textContent = err.message === "unauthorized" ? "Sai mật khẩu." : err.message;
+  }
+});
+$("#logout").onclick = () => logout(false);
+
+async function enter(){
+  $("#login").classList.add("hidden"); $("#app").classList.remove("hidden");
+  await loadAll();
+}
+async function loadAll(){
+  try {
+    const [k, r] = await Promise.all([api("GET","/api/admin/keys"), api("GET","/api/admin/releases")]);
+    S.keys = k; S.releases = r;
+    renderAll();
+  } catch(e){ toast(e.message); }
+}
+$("#refresh").onclick = async () => { await loadAll(); toast("Đã làm mới"); };
+
+/* ---------- tabs ---------- */
+$$(".tab").forEach(b => b.onclick = () => {
+  S.tab = b.dataset.tab;
+  $$(".tab").forEach(t => t.setAttribute("aria-selected", t===b));
+  $("#pane-keys").classList.toggle("hidden", S.tab!=="keys");
+  $("#pane-updates").classList.toggle("hidden", S.tab!=="updates");
+});
+
+/* ---------- keys: render ---------- */
+function renderAll(){ renderStats(); renderKeys(); renderReleases(); renderVdist(); }
+
+function renderStats(){
+  const c = {all:S.keys.length, active:0, inactive:0, locked:0, expired:0};
+  S.keys.forEach(k => c[k.status]++);
+  const items = [["all","Tất cả"],["active","Đang hoạt động"],["inactive","Chưa kích hoạt"],["locked","Đã khóa"],["expired","Hết hạn"]];
+  $("#stats").innerHTML = items.map(([id,l]) =>
+    `<button class="stat" data-f="${id}" aria-pressed="${S.filter===id}"><div class="n">${c[id]}</div><div class="l"><span class="dot ${id}"></span>${l}</div></button>`).join("");
+  $$("#stats .stat").forEach(b => b.onclick = () => { S.filter = b.dataset.f; renderStats(); renderKeys(); });
+}
+
+function expiryCell(k){
+  if(k.status==="inactive") return `${k.days} ngày<div class="sub">tính từ lúc kích hoạt</div>`;
+  const left = k.days_left;
+  const d = Math.ceil(left || 0);
+  let line;
+  if(k.status==="expired") line = `<span class="warn-text">Đã hết hạn</span>`;
+  else if(k.status==="locked" && left===0) line = `<span class="warn-text">Đã hết hạn</span>`;
+  else line = `<span class="${d<=3?"warn-text":""}">Còn ${d} ngày</span>`;
+  return `${line}<div class="sub">đến ${fmtDate(k.expires_at)}</div>`;
+}
+
+function renderKeys(){
+  const q = S.q.trim().toLowerCase();
+  const rows = S.keys.filter(k =>
+    (S.filter==="all" || k.status===S.filter) &&
+    (!q || (k.lkey+" "+(k.customer||"")+" "+(k.app_version||"")).toLowerCase().includes(q)));
+  $("#keyRows").innerHTML = rows.map(k => `
+    <tr data-key="${esc(k.lkey)}">
+      <td class="k"><span class="key">${esc(k.lkey)}<button class="copy" data-act="copy" title="Copy key">Copy</button></span></td>
+      <td data-label="Khách"><div class="v">${k.customer ? esc(k.customer) : '<span class="sub">—</span>'}</div></td>
+      <td data-label="Trạng thái"><div class="v"><span class="badge ${k.status}">${STATUS[k.status].label}</span></div></td>
+      <td data-label="Thời hạn"><div class="v">${expiryCell(k)}</div></td>
+      <td data-label="Phiên bản"><div class="v">${k.app_version ? esc(k.app_version) : '<span class="sub">—</span>'}</div></td>
+      <td data-label="Máy"><div class="v">${k.hwid ? `<span class="key" title="${esc(k.hwid)}">${esc(k.hwid.slice(0,8))}…</span>` : '<span class="sub">chưa gắn máy</span>'}
+          <div class="sub">${k.activated_at ? "online " + ago(k.last_seen_at) : "—"}</div></div></td>
+      <td class="a"><div class="acts">
+        ${k.status==="locked"
+          ? `<button class="btn sm" data-act="unlock">Mở khóa</button>`
+          : `<button class="btn sm" data-act="lock">Khóa</button>`}
+        <div class="menu"><button class="btn sm" data-act="menu" aria-haspopup="true" aria-label="Thêm thao tác">⋯</button></div>
+      </div></td>
+    </tr>`).join("");
+  const empty = $("#keyEmpty");
+  empty.classList.toggle("hidden", rows.length>0);
+  empty.textContent = S.keys.length ? "Không có key nào khớp bộ lọc." : "Chưa có key nào. Bấm “+ Tạo key” để bắt đầu.";
+}
+$("#q").addEventListener("input", e => { S.q = e.target.value; renderKeys(); });
+
+/* ---------- keys: actions ---------- */
+let menuAt = 0;
+function closeMenus(){ $$(".menu-pop").forEach(m=>m.remove()); }
+document.addEventListener("click", e => { if(!e.target.closest(".menu")) closeMenus(); });
+addEventListener("scroll", () => { if(Date.now()-menuAt > 300) closeMenus(); }, true); addEventListener("resize", closeMenus);
+document.addEventListener("keydown", e => { if(e.key==="Escape") closeMenus(); });
+
+$("#keyRows").addEventListener("click", async e => {
+  const btn = e.target.closest("button[data-act]"); if(!btn) return;
+  const key = btn.closest("tr").dataset.key;
+  const k = S.keys.find(x => x.lkey===key);
+  const act = btn.dataset.act;
+  if(act==="copy") return copyText(key);
+  if(act==="menu"){
+    const had = btn.parentElement.querySelector(".menu-pop"); closeMenus(); if(had) return;
+    const pop = document.createElement("div"); pop.className = "menu-pop";
+    pop.innerHTML = `<button data-act="extend">Gia hạn / giảm ngày…</button>
+      <button data-act="reset">Gỡ khóa máy (cho đổi máy)</button>
+      <button data-act="rename">Sửa tên khách…</button>
+      <button data-act="delete" class="danger">Xóa key…</button>`;
+    btn.parentElement.appendChild(pop); menuAt = Date.now();
+    const r = btn.getBoundingClientRect(), ph = pop.offsetHeight;
+    pop.style.left = Math.max(8, r.right - pop.offsetWidth) + "px";
+    pop.style.top = (r.bottom + 4 + ph > innerHeight ? Math.max(8, r.top - ph - 4) : r.bottom + 4) + "px";
+    return;
+  }
+  closeMenus();
+  try {
+    if(act==="lock"){
+      if(!await confirmBox("Khóa key?", `Khách dùng <b>${esc(key)}</b> sẽ bị chặn ở lần mở app tiếp theo (cần có mạng).`, "Khóa key")) return;
+      await api("POST",`/api/admin/keys/${key}/revoke`); toast("Đã khóa key");
+    } else if(act==="unlock"){
+      await api("POST",`/api/admin/keys/${key}/unrevoke`); toast("Đã mở khóa");
+    } else if(act==="reset"){
+      if(!await confirmBox("Gỡ khóa máy?", "Khách sẽ nhập lại key trên máy mới. Chỉ làm khi khách thật sự đổi máy.", "Gỡ khóa máy", false)) return;
+      await api("POST",`/api/admin/keys/${key}/reset-hwid`); toast("Đã gỡ khóa máy");
+    } else if(act==="delete"){
+      if(!await confirmBox("Xóa key vĩnh viễn?", `<b>${esc(key)}</b>${k.customer?` (${esc(k.customer)})`:""} sẽ bị xóa hẳn khỏi hệ thống và không khôi phục được. Muốn chỉ chặn tạm thời thì dùng “Khóa”.`, "Xóa vĩnh viễn")) return;
+      await api("DELETE",`/api/admin/keys/${key}`); toast("Đã xóa key");
+    } else if(act==="extend"){
+      const v = await modal({title:"Gia hạn key", ok:"Áp dụng", body:`
+        <p class="sub" style="margin:6px 0 0">${k.status==="inactive" ? "Key chưa kích hoạt: cộng vào số ngày gốc." : "Cộng thêm vào ngày hết hạn hiện tại (key đã hết hạn thì tính từ hôm nay)."}</p>
+        <label for="xd">Số ngày (nhập số âm để giảm)</label><input id="xd" class="in" type="number" value="30" step="1" required>
+        <div class="chipsrow">${[7,30,90,365].map(n=>`<button type="button" class="chipbtn" data-n="${n}">+${n}</button>`).join("")}</div>`,
+        onOpen:d=>{ $$(".chipbtn",d).forEach(c=>c.onclick=()=>$("#xd").value=c.dataset.n); $("#xd").select(); },
+        getValues:()=>parseInt($("#xd").value,10)});
+      if(!v) return;
+      await api("POST",`/api/admin/keys/${key}/extend`,{days:v}); toast("Đã cập nhật thời hạn");
+    } else if(act==="rename"){
+      const v = await modal({title:"Sửa tên khách", ok:"Lưu", body:`<label for="cn">Tên khách / ghi chú</label><input id="cn" class="in" value="${esc(k.customer||"")}" maxlength="120">`,
+        onOpen:()=>$("#cn").select(), getValues:()=>$("#cn").value});
+      if(v===null) return;
+      await api("POST",`/api/admin/keys/${key}/customer`,{customer:v}); toast("Đã lưu");
+    }
+    await loadAll();
+  } catch(err){ toast(err.message); }
+});
+
+$("#newKey").onclick = async () => {
+  const v = await modal({title:"Tạo key mới", ok:"Tạo key", body:`
+    <label for="nd">Thời hạn (ngày)</label>
+    <input id="nd" class="in" type="number" min="1" max="3650" value="30" required>
+    <div class="chipsrow">${[7,30,90,180,365].map(n=>`<button type="button" class="chipbtn" data-n="${n}">${n} ngày</button>`).join("")}</div>
+    <div class="row2">
+      <div><label for="nc">Tên khách / ghi chú</label><input id="nc" class="in" maxlength="120" placeholder="vd. Nguyễn Văn A"></div>
+      <div><label for="nq">Số lượng</label><input id="nq" class="in" type="number" min="1" max="100" value="1" required></div>
+    </div>
+    <div class="sub" style="margin-top:10px">Hạn dùng chỉ bắt đầu tính khi khách kích hoạt lần đầu.</div>`,
+    onOpen:d=>$$(".chipbtn",d).forEach(c=>c.onclick=()=>$("#nd").value=c.dataset.n),
+    getValues:()=>({days:parseInt($("#nd").value,10), customer:$("#nc").value, count:parseInt($("#nq").value,10)})});
+  if(!v) return;
+  try {
+    const r = await api("POST","/api/admin/keys", v);
+    await loadAll();
+    const text = r.keys.join("\n");
+    await modal({title:`Đã tạo ${r.keys.length} key`, ok:"Copy tất cả", cancel:"Đóng", body:`<div class="sub" style="margin-top:6px">${r.days} ngày${r.customer?` · ${esc(r.customer)}`:""}</div><div class="keylist">${esc(text)}</div>`,
+      getValues:()=>{copyText(text); return true;}});
+  } catch(err){ toast(err.message); }
+};
+
+/* ---------- releases ---------- */
+function renderReleases(){
+  const card = $("#relCard");
+  if(!S.releases.length){ card.innerHTML = `<div class="empty">Chưa có bản cập nhật nào.<br>Tải file .exe lên ở khung bên trái.</div>`; return; }
+  const latestId = (S.releases.find(r=>r.published)||{}).id;
+  card.innerHTML = S.releases.map(r => `
+    <div class="rel" data-id="${r.id}">
+      <div class="main">
+        <div><span class="ver">v${esc(r.version)}</span>
+          ${r.id===latestId ? '<span class="badge new">Mới nhất</span> ' : ''}
+          ${r.mandatory ? '<span class="badge expired">Bắt buộc</span> ' : ''}
+          ${r.published ? '' : '<span class="badge inactive">Đang ẩn</span>'}</div>
+        ${r.notes ? `<p class="notes">${esc(r.notes)}</p>` : ""}
+        <div class="chips"><span class="chip">${esc(r.filename)}</span><span class="chip">${fmtSize(r.size)}</span>
+          <span class="chip">${fmtDate(r.created_at)}</span><span class="chip">${r.downloads} lượt tải</span></div>
+      </div>
+      <div class="acts" style="flex-direction:column;align-items:stretch">
+        <button class="btn sm" data-ra="pub">${r.published?"Ẩn":"Hiện lại"}</button>
+        <button class="btn sm" data-ra="mand">${r.mandatory?"Bỏ bắt buộc":"Đặt bắt buộc"}</button>
+        <button class="btn sm danger" data-ra="del">Xóa</button>
+      </div>
+    </div>`).join("");
+}
+$("#relCard").addEventListener("click", async e => {
+  const b = e.target.closest("[data-ra]"); if(!b) return;
+  const id = +b.closest(".rel").dataset.id; const r = S.releases.find(x=>x.id===id);
+  try{
+    if(b.dataset.ra==="pub") await api("POST",`/api/admin/releases/${id}`,{published:!r.published});
+    if(b.dataset.ra==="mand") await api("POST",`/api/admin/releases/${id}`,{mandatory:!r.mandatory});
+    if(b.dataset.ra==="del"){
+      if(!await confirmBox("Xóa bản cập nhật?", `Bản <b>v${esc(r.version)}</b> và file của nó sẽ bị xóa khỏi server.`, "Xóa")) return;
+      await api("DELETE",`/api/admin/releases/${id}`); toast("Đã xóa");
+    }
+    await loadAll();
+  }catch(err){ toast(err.message); }
+});
+
+function renderVdist(){
+  const c = {};
+  S.keys.filter(k=>k.activated_at).forEach(k => { const v = k.app_version || "chưa rõ"; c[v]=(c[v]||0)+1; });
+  const ent = Object.entries(c).sort((a,b)=>b[1]-a[1]);
+  $("#vdist").innerHTML = ent.length ? ent.map(([v,n])=>`<span class="chip"><b style="color:var(--text)">${esc(v)}</b> · ${n} khách</span>`).join("") : '<span class="sub">Chưa có dữ liệu.</span>';
+}
+
+/* ---------- upload ---------- */
+let picked = null;
+const drop = $("#drop"), fileIn = $("#file");
+function pick(f){
+  picked = f;
+  $("#dropText").innerHTML = f ? `<b>${esc(f.name)}</b><br>${fmtSize(f.size)}` : "Kéo thả file <b>.exe</b> vào đây<br>hoặc bấm để chọn file";
+}
+drop.onclick = () => fileIn.click();
+drop.onkeydown = e => { if(e.key==="Enter"||e.key===" "){ e.preventDefault(); fileIn.click(); } };
+fileIn.onchange = () => pick(fileIn.files[0] || null);
+["dragenter","dragover"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave","drop"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove("over"); }));
+drop.addEventListener("drop", e => { if(e.dataTransfer.files[0]) pick(e.dataTransfer.files[0]); });
+
+$("#upForm").addEventListener("submit", e => {
+  e.preventDefault();
+  if(!picked) return toast("Chưa chọn file cập nhật.");
+  const fd = new FormData();
+  fd.append("file", picked); fd.append("version", $("#ver").value.trim());
+  fd.append("notes", $("#notes").value); fd.append("mandatory", $("#mand").checked ? "1" : "0");
+  const btn = $("#upBtn"), prog = $("#prog"), bar = $("i", prog);
+  btn.disabled = true; prog.classList.remove("hidden"); bar.style.width = "0";
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST","/api/admin/releases"); xhr.setRequestHeader("X-Admin-Token", TOKEN);
+  xhr.upload.onprogress = ev => { if(ev.lengthComputable){ const p = Math.round(ev.loaded/ev.total*100); bar.style.width = p+"%"; btn.textContent = `Đang tải lên… ${p}%`; } };
+  xhr.onload = async () => {
+    let d = {}; try{ d = JSON.parse(xhr.responseText); }catch(_){}
+    btn.disabled = false; btn.textContent = "Tải lên & phát hành"; prog.classList.add("hidden");
+    if(xhr.status===401){ logout(true); return; }
+    if(xhr.status>=200 && xhr.status<300){
+      toast(`Đã phát hành v${d.version}`); pick(null); fileIn.value=""; $("#ver").value=""; $("#notes").value=""; $("#mand").checked=false;
+      await loadAll();
+    } else toast(d.message || d.error || ("Lỗi "+xhr.status));
+  };
+  xhr.onerror = () => { btn.disabled=false; btn.textContent="Tải lên & phát hành"; prog.classList.add("hidden"); toast("Mất kết nối khi tải lên."); };
+  xhr.send(fd);
+});
+
+/* ---------- boot ---------- */
+(async function(){
+  if(!TOKEN) return showLogin();
+  try { await api("GET","/api/admin/ping"); enter(); }
+  catch(e){ if(TOKEN) showLogin(e.message); }
+})();
+</script>
+</body>
+</html>
