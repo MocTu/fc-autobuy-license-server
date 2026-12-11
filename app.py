@@ -303,6 +303,16 @@ def api_update_check():
         db.commit()
 
     cur = vkey(version)
+    # Nếu file .exe đang chạy trùng hệt (sha256) một bản đã đăng thì máy này CHẮC CHẮN đang ở bản đó,
+    # dù số APP_VERSION bên trong file có ghi khác -> không hỏi cập nhật lại nữa.
+    exe_sha = (data.get("exe_sha256") or "").strip().lower()
+    if exe_sha:
+        same = db.execute("SELECT version FROM releases WHERE sha256=?", (exe_sha,)).fetchone()
+        if same:
+            cur = max(cur, vkey(same["version"]))
+            if same["version"] != row["app_version"]:
+                db.execute("UPDATE licenses SET app_version=? WHERE lkey=?", (same["version"], key))
+                db.commit()
     published = db.execute("SELECT * FROM releases WHERE published=1").fetchall()
     newer = [r for r in published if vkey(r["version"]) > cur]
     if not newer:
