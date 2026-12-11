@@ -257,7 +257,7 @@ def api_check():
             (now, expires_at, hwid, now, app_version, key),
         )
         db.commit()
-        return jsonify(status="ok", activated=True, expires_at=expires_at, days_left=row_duration(row) / 86400)
+        return jsonify(status="ok", activated=True, expires_at=expires_at, days_left=row_duration(row) / 86400, server_time=now)
 
     # Đã kích hoạt trước đó: kiểm tra đúng máy
     # (hwid=NULL do admin "gỡ khoá máy" -> cho kích hoạt lại trên máy mới)
@@ -275,7 +275,15 @@ def api_check():
     )
     db.commit()
     days_left = max(0, (row["expires_at"] - now) / 86400) if row["expires_at"] else None
-    return jsonify(status="ok", activated=True, expires_at=row["expires_at"], days_left=days_left)
+    return jsonify(status="ok", activated=True, expires_at=row["expires_at"], days_left=days_left, server_time=now)
+
+
+@app.get("/api/time")
+def api_time():
+    """Giờ chuẩn của server (epoch, giây). App dùng để chỉnh lại đồng hồ máy khách khi bị lệch."""
+    resp = jsonify(t=time.time())
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @app.post("/api/update/check")
