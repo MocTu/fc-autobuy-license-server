@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
-<title>FC AutoBuy · Quản lý bản quyền</title>
+<title>FC ÆTool · Quản lý bản quyền</title>
 <style>
 :root{
   --bg:#f5f6f8; --surface:#fff; --surface2:#f0f2f5; --border:#e2e5ea; --text:#1b1f27; --muted:#667085;
@@ -162,7 +162,7 @@ dialog::backdrop{background:rgba(10,12,18,.55)}
 
 <section id="login" class="login hidden">
   <form class="card" id="loginForm" autocomplete="off">
-    <h1>FC AutoBuy</h1>
+    <h1>FC ÆTool</h1>
     <div class="sub">Đăng nhập trang quản lý bản quyền</div>
     <label for="tok">Mật khẩu quản trị (ADMIN_TOKEN)</label>
     <input id="tok" class="in" type="password" required autofocus>
@@ -174,7 +174,7 @@ dialog::backdrop{background:rgba(10,12,18,.55)}
 <div id="app" class="hidden">
   <header>
     <div class="wrap bar">
-      <div class="brand">FC AutoBuy<small>Quản lý bản quyền</small></div>
+      <div class="brand">FC ÆTool<small>Quản lý bản quyền</small></div>
       <nav class="tabs" role="tablist">
         <button class="tab" role="tab" data-tab="keys" aria-selected="true">Key</button>
         <button class="tab" role="tab" data-tab="updates" aria-selected="false">Bản cập nhật</button>
@@ -191,6 +191,9 @@ dialog::backdrop{background:rgba(10,12,18,.55)}
       <div class="stats" id="stats"></div>
       <div class="toolbar">
         <input class="search" id="q" type="search" placeholder="Tìm key, tên khách, phiên bản…" aria-label="Tìm key">
+        <button class="btn" id="expKeys" title="Tải file sao lưu toàn bộ key về máy">Sao lưu</button>
+        <button class="btn" id="impKeys" title="Nạp lại key từ file sao lưu">Khôi phục…</button>
+        <input type="file" id="impFile" accept=".json,application/json" hidden>
         <button class="btn primary" id="newKey">+ Tạo key</button>
       </div>
       <div class="card tablewrap">
@@ -505,6 +508,48 @@ $("#newKey").onclick = async () => {
 };
 
 /* ---------- releases ---------- */
+/* ---------- sao lưu / khôi phục key ---------- */
+$("#expKeys").onclick = async () => {
+  try {
+    const d = await api("GET", "/api/admin/keys/export");
+    if(!d.count) return toast("Chưa có key nào để sao lưu.");
+    const dt = new Date(), p2 = n => String(n).padStart(2, "0");
+    const name = `fc-keys-backup-${dt.getFullYear()}-${p2(dt.getMonth()+1)}-${p2(dt.getDate())}.json`;
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(d, null, 2)], {type:"application/json"}));
+    a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+    toast(`Đã tải file sao lưu ${d.count} key`);
+  } catch(err){ toast(err.message); }
+};
+
+$("#impKeys").onclick = () => $("#impFile").click();
+$("#impFile").onchange = async e => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  if(!f) return;
+  let list;
+  try {
+    const j = JSON.parse(await f.text());
+    list = Array.isArray(j) ? j : j.keys;
+    if(!Array.isArray(list)) throw 0;
+  } catch(_){ return toast("File không phải file sao lưu key hợp lệ."); }
+  if(!list.length) return toast("File sao lưu không có key nào.");
+  const v = await modal({title:"Khôi phục key từ file", ok:"Khôi phục", body:`
+    <p style="margin-top:0">File có <b>${list.length}</b> key.</p>
+    <label style="display:flex;gap:8px;align-items:flex-start;font-weight:400;margin-top:10px"><input type="radio" name="impm" value="skip" checked style="margin-top:3px"><span>Chỉ thêm key chưa có <span class="sub">(giữ nguyên các key đang có trên server)</span></span></label>
+    <label style="display:flex;gap:8px;align-items:flex-start;font-weight:400;margin-top:10px"><input type="radio" name="impm" value="overwrite" style="margin-top:3px"><span>Ghi đè key trùng bằng dữ liệu trong file</span></label>`,
+    getValues:()=>({mode:document.querySelector("input[name=impm]:checked").value})});
+  if(!v) return;
+  try {
+    const r = await api("POST", "/api/admin/keys/import", {keys:list, mode:v.mode});
+    await loadAll();
+    await modal({title:"Đã khôi phục", ok:"Đóng", cancel:"", body:
+      `<p style="margin-top:0">Thêm mới: <b>${r.added}</b><br>Ghi đè: <b>${r.updated}</b><br>Bỏ qua (đã có): <b>${r.skipped}</b><br>Lỗi định dạng: <b>${r.invalid}</b></p>`});
+  } catch(err){ toast(err.message); }
+};
+
 function renderReleases(){
   const card = $("#relCard");
   if(!S.releases.length){ card.innerHTML = `<div class="empty">Chưa có bản cập nhật nào.<br>Tải file .py (hoặc .exe) lên ở khung bên trái.</div>`; return; }

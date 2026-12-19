@@ -1,5 +1,5 @@
 """
-FC AutoBuy - License + Update Server
+FC ÆTool - License + Update Server
 =====================================
 Server nhỏ (Flask + SQLite) làm 3 việc:
 
@@ -459,6 +459,93 @@ def admin_delete_key(key):
     return jsonify(ok=True)
 
 
+# ----------------------------------------------- sao lưu / khôi phục danh sách key
+BACKUP_COLS = ("lkey", "customer", "days", "duration", "created_at", "activated_at",
+               "expires_at", "hwid", "revoked", "last_seen_at", "app_version")
+KEY_RE = re.compile(r"[A-Z0-9-]{6,64}")
+
+
+def _num(v, default=None):
+    """Đọc số hữu hạn từ JSON; sai/rỗng -> default."""
+    if v is None or v == "" or isinstance(v, bool):
+        return default
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return default
+    return f if f == f and abs(f) != float("inf") else default
+
+
+@app.get("/api/admin/keys/export")
+@admin_required
+def admin_export_keys():
+    """Trả toàn bộ key (đủ cột gốc: hạn, máy đã gắn, trạng thái khoá...) để admin tải về làm file sao lưu."""
+    rows = get_db().execute("SELECT * FROM licenses ORDER BY created_at").fetchall()
+    keys = [{c: r[c] for c in BACKUP_COLS} for r in rows]
+    return jsonify(format="fc-keys-backup", version=1, exported_at=time.time(), count=len(keys), keys=keys)
+
+
+@app.post("/api/admin/keys/import")
+@admin_required
+def admin_import_keys():
+    """Nạp lại danh sách key từ file sao lưu.
+    mode = "skip" (mặc định): chỉ thêm key chưa có, không đụng key đang có.
+    mode = "overwrite": key trùng sẽ bị ghi đè bằng dữ liệu trong file."""
+    data = request.get_json(silent=True) or {}
+    items = data.get("keys")
+    if not isinstance(items, list):
+        return jsonify(error="bad_format", message="File sao lưu không đúng định dạng."), 400
+    if len(items) > 50000:
+        return jsonify(error="too_many", message="File có quá nhiều key (tối đa 50.000)."), 400
+    overwrite = data.get("mode") == "overwrite"
+    db = get_db()
+    added = updated = skipped = invalid = 0
+    now = time.time()
+    for it in items:
+        if not isinstance(it, dict):
+            invalid += 1
+            continue
+        key = str(it.get("lkey") or "").strip().upper()
+        duration = _num(it.get("duration"))
+        if duration is None:
+            d = _num(it.get("days"))
+            duration = d * 86400 if d is not None else None
+        if not KEY_RE.fullmatch(key) or duration is None or not 1 <= duration <= MAX_DURATION:
+            invalid += 1
+            continue
+        duration = int(duration)
+        hwid = it.get("hwid")
+        ver = it.get("app_version")
+        vals = (
+            key,
+            str(it.get("customer") or "").strip()[:120],
+            max(1, -(-duration // 86400)),
+            duration,
+            _num(it.get("created_at"), now),
+            _num(it.get("activated_at")),
+            _num(it.get("expires_at")),
+            str(hwid)[:200] if hwid else None,
+            1 if it.get("revoked") else 0,
+            _num(it.get("last_seen_at")),
+            str(ver)[:40] if ver else None,
+        )
+        exists = db.execute("SELECT 1 FROM licenses WHERE lkey=?", (key,)).fetchone() is not None
+        if exists and not overwrite:
+            skipped += 1
+            continue
+        db.execute(
+            "INSERT OR REPLACE INTO licenses (lkey, customer, days, duration, created_at, activated_at,"
+            " expires_at, hwid, revoked, last_seen_at, app_version) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            vals,
+        )
+        if exists:
+            updated += 1
+        else:
+            added += 1
+    db.commit()
+    return jsonify(ok=True, added=added, updated=updated, skipped=skipped, invalid=invalid)
+
+
 @app.post("/api/admin/keys/<key>/revoke")
 @admin_required
 def admin_revoke(key):
@@ -762,7 +849,7 @@ def admin_create_build():
     cur = db.execute(
         "INSERT INTO builds (job_id, version, notes, mandatory, filename, source_name, status, created_at, updated_at)"
         " VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
-        (job_id, version, notes, mandatory, secure_filename(f.filename) or "fc_autobuy.py", src_name, now, now),
+        (job_id, version, notes, mandatory, secure_filename(f.filename) or "FCAETool.py", src_name, now, now),
     )
     db.commit()
     bid = cur.lastrowid
@@ -872,7 +959,7 @@ def build_source(job_id):
     p = source_path(row)
     if row["status"] not in ("queued", "building") or not p or not os.path.isfile(p):
         return jsonify(error="gone"), 410
-    return send_file(p, as_attachment=True, download_name="fc_autobuy.py", mimetype="text/x-python")
+    return send_file(p, as_attachment=True, download_name="FCAETool.py", mimetype="text/x-python")
 
 
 @app.post("/api/build/<job_id>/status")
@@ -908,7 +995,7 @@ def build_result(job_id):
     if f is None:
         return jsonify(error="no_file"), 400
     db = get_db()
-    res, err = create_release(db, f.save, f"FCAutoBuy_{row['version']}.exe", row["version"], row["notes"] or "", row["mandatory"])
+    res, err = create_release(db, f.save, f"FCAETool_{row['version']}.exe", row["version"], row["notes"] or "", row["mandatory"])
     if err:
         resp, code = err
         msg = (resp.get_json() or {}).get("message") or "Không đăng được bản phát hành."
