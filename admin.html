@@ -196,6 +196,7 @@ dialog::backdrop{background:rgba(10,12,18,.55)}
         <input type="file" id="impFile" accept=".json,application/json" hidden>
         <button class="btn primary" id="newKey">+ Tạo key</button>
       </div>
+      <div id="bkStatus" class="sub" style="margin:-4px 0 12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"></div>
       <div class="card tablewrap">
         <table>
           <thead><tr>
@@ -363,6 +364,7 @@ async function loadAll(){
     const [k, r, b] = await Promise.all([api("GET","/api/admin/keys"), api("GET","/api/admin/releases"), api("GET","/api/admin/builds")]);
     S.keys = k; S.releases = r; S.builds = b;
     renderAll();
+    loadBackupStatus();
     pollBuilds();
   } catch(e){ toast(e.message); }
 }
@@ -508,6 +510,35 @@ $("#newKey").onclick = async () => {
 };
 
 /* ---------- releases ---------- */
+/* ---------- trạng thái tự sao lưu ---------- */
+async function loadBackupStatus(){
+  const el = $("#bkStatus");
+  try {
+    const b = await api("GET", "/api/admin/backup/status");
+    const chip = (cls, txt) => `<span class="badge ${cls}">${txt}</span>`;
+    let html;
+    if(!b.enabled){
+      html = chip("expired", "Chưa bật tự sao lưu") + `<span>Server thiếu BACKUP_REPO / BACKUP_TOKEN. Hãy bấm <b>Sao lưu</b> thủ công thường xuyên.</span>`;
+    } else if(b.blocked){
+      html = chip("locked", "Chưa nạp lại được bản sao lưu") + `<span>${esc(b.error || "Đang thử lại…")} Server tạm không ghi đè bản sao lưu trên GitHub.</span>`;
+    } else if(b.error){
+      html = chip("locked", "Tự sao lưu đang lỗi") + `<span>${esc(b.error)} (${ago(b.error_at)}). Hãy sửa rồi bấm <b>Sao lưu</b> thủ công để có file dự phòng.</span>`;
+    } else if(b.ok_at){
+      html = chip("active", "Đã tự sao lưu") + `<span>${b.count} key · ${ago(b.ok_at)}${b.pending ? " · đang chờ đẩy thay đổi mới" : ""}</span>`;
+    } else {
+      html = chip("inactive", "Tự sao lưu đã bật") + `<span>${b.pending ? "Đang chờ đẩy lần đầu…" : "Chưa có thay đổi nào kể từ khi server khởi động."}</span>`;
+    }
+    if(b.enabled && b.restored_at) html += `<span>· Server vừa tự nạp lại <b>${b.restored_count}</b> key từ GitHub (${ago(b.restored_at)}).</span>`;
+    if(b.enabled) html += `<button class="btn sm" id="bkNow">Sao lưu ngay</button>`;
+    el.innerHTML = html;
+    const nb = $("#bkNow");
+    if(nb) nb.onclick = async () => {
+      try { await api("POST", "/api/admin/backup/now"); toast("Đang đẩy bản sao lưu lên GitHub…"); setTimeout(loadBackupStatus, 12000); }
+      catch(err){ toast(err.message); }
+    };
+  } catch(e){ el.innerHTML = ""; }
+}
+
 /* ---------- sao lưu / khôi phục key ---------- */
 $("#expKeys").onclick = async () => {
   try {

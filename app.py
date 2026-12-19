@@ -29,6 +29,11 @@ Tự build .exe từ file .py (tuỳ chọn, xem HUONG_DAN_BUILD_TU_DONG.md):
     BUILD_SECRET    chuỗi bí mật dùng chung giữa server này và GitHub Actions (đặt cả 2 nơi).
     PUBLIC_URL      địa chỉ công khai của server (vd. https://xxx.onrender.com) để GitHub gọi ngược lại.
     GH_WORKFLOW     tên file workflow (mặc định build.yml).   GH_REF  nhánh (mặc định main).
+
+Tự sao lưu key lên GitHub, tự nạp lại khi server mất dữ liệu (xem HUONG_DAN_TU_SAO_LUU.md):
+    BACKUP_REPO     (khuyên dùng) repo GitHub RIÊNG TƯ để tự sao lưu key, dạng  tenban/fc-autobuy-keys.
+    BACKUP_TOKEN    token GitHub fine-grained, quyền Contents: Read and write, chỉ cấp cho repo đó.
+    BACKUP_BRANCH   (tuỳ chọn) nhánh lưu bản sao lưu; để trống = nhánh mặc định.
 """
 import ast
 import hashlib
@@ -70,6 +75,14 @@ BUILD_SECRET = os.environ.get("BUILD_SECRET", "")
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 BUILD_ENABLED = bool(GH_TOKEN and GH_REPO and BUILD_SECRET)
 MAX_PY_MB = 50
+
+# --- Tự sao lưu danh sách key lên 1 repo GitHub RIÊNG TƯ (và tự nạp lại khi server mất dữ liệu) ---
+BACKUP_REPO = os.environ.get("BACKUP_REPO", "").strip().strip("/")      # vd. tenban/fc-autobuy-keys
+BACKUP_TOKEN = os.environ.get("BACKUP_TOKEN", "")                       # fine-grained, quyền Contents: Read and write
+BACKUP_BRANCH = os.environ.get("BACKUP_BRANCH", "").strip()             # để trống = nhánh mặc định của repo
+BACKUP_PATH = os.environ.get("BACKUP_PATH", "keys-backup.json").strip().strip("/")
+BACKUP_DELAY = float(os.environ.get("BACKUP_DELAY", "8"))               # giây gom các thay đổi liên tiếp
+BACKUP_ENABLED = bool(BACKUP_REPO and BACKUP_TOKEN)
 BUILD_TIMEOUT = 45 * 60  # giây: build kẹt quá lâu thì coi như lỗi
 
 app = Flask(__name__)
@@ -300,12 +313,14 @@ def api_check():
             (now, expires_at, hwid, now, app_version, key),
         )
         db.commit()
+        g.backup_needed = True  # key vừa được gắn máy + bắt đầu tính hạn -> phải sao lưu
         return jsonify(status="ok", activated=True, expires_at=expires_at, days_left=row_duration(row) / 86400, server_time=now)
 
     # Đã kích hoạt trước đó: kiểm tra đúng máy
     # (hwid=NULL do admin "gỡ khoá máy" -> cho kích hoạt lại trên máy mới)
     if row["hwid"] is None:
         db.execute("UPDATE licenses SET hwid=? WHERE lkey=?", (hwid, key))
+        g.backup_needed = True  # gắn máy mới sau khi admin gỡ khoá máy
     elif row["hwid"] != hwid:
         return jsonify(status="invalid", reason="hwid_mismatch"), 409
 
@@ -485,20 +500,9 @@ def admin_export_keys():
     return jsonify(format="fc-keys-backup", version=1, exported_at=time.time(), count=len(keys), keys=keys)
 
 
-@app.post("/api/admin/keys/import")
-@admin_required
-def admin_import_keys():
-    """Nạp lại danh sách key từ file sao lưu.
-    mode = "skip" (mặc định): chỉ thêm key chưa có, không đụng key đang có.
-    mode = "overwrite": key trùng sẽ bị ghi đè bằng dữ liệu trong file."""
-    data = request.get_json(silent=True) or {}
-    items = data.get("keys")
-    if not isinstance(items, list):
-        return jsonify(error="bad_format", message="File sao lưu không đúng định dạng."), 400
-    if len(items) > 50000:
-        return jsonify(error="too_many", message="File có quá nhiều key (tối đa 50.000)."), 400
-    overwrite = data.get("mode") == "overwrite"
-    db = get_db()
+def import_keys(db, items, overwrite=False):
+    """Nạp danh sách key (dict) vào bảng licenses. Trả về dict số lượng thêm/ghi đè/bỏ qua/lỗi.
+    Không commit - người gọi tự commit."""
     added = updated = skipped = invalid = 0
     now = time.time()
     for it in items:
@@ -542,8 +546,25 @@ def admin_import_keys():
             updated += 1
         else:
             added += 1
+    return dict(added=added, updated=updated, skipped=skipped, invalid=invalid)
+
+
+@app.post("/api/admin/keys/import")
+@admin_required
+def admin_import_keys():
+    """Nạp lại danh sách key từ file sao lưu.
+    mode = "skip" (mặc định): chỉ thêm key chưa có, không đụng key đang có.
+    mode = "overwrite": key trùng sẽ bị ghi đè bằng dữ liệu trong file."""
+    data = request.get_json(silent=True) or {}
+    items = data.get("keys")
+    if not isinstance(items, list):
+        return jsonify(error="bad_format", message="File sao lưu không đúng định dạng."), 400
+    if len(items) > 50000:
+        return jsonify(error="too_many", message="File có quá nhiều key (tối đa 50.000)."), 400
+    db = get_db()
+    res = import_keys(db, items, overwrite=data.get("mode") == "overwrite")
     db.commit()
-    return jsonify(ok=True, added=added, updated=updated, skipped=skipped, invalid=invalid)
+    return jsonify(ok=True, **res)
 
 
 @app.post("/api/admin/keys/<key>/revoke")
@@ -1032,7 +1053,253 @@ def too_large(_):
     return jsonify(error="too_large", message=f"File vượt quá {MAX_UPLOAD_MB} MB."), 413
 
 
+
+# =================================================== tự sao lưu key lên GitHub
+import base64
+import threading
+import urllib.parse
+
+_bk = {
+    "ok_at": None, "err": None, "err_at": None, "count": None,
+    "last_hash": None, "sha": None,
+    "blocked": False,       # True = chưa nạp lại được bản sao lưu lúc khởi động -> KHÔNG được đẩy đè lên GitHub
+    "dirty": False,         # có thay đổi chưa đẩy lên
+    "restored_at": None, "restored_count": None,
+}
+_bk_lock = threading.Lock()
+_bk_wake = threading.Event()
+_bk_started = False
+
+
+def _bk_log(msg):
+    print(f"[backup] {msg}", flush=True)
+
+
+def _bk_set_error(msg):
+    with _bk_lock:
+        _bk["err"], _bk["err_at"] = msg, time.time()
+    _bk_log("LỖI: " + msg)
+
+
+def gh_backup_request(method, path, body=None, raw=False):
+    """Gọi GitHub API cho repo sao lưu. Trả (mã HTTP, dữ liệu). Mã 0 = lỗi mạng. Không raise."""
+    headers = {
+        "Authorization": f"Bearer {BACKUP_TOKEN}",
+        "Accept": "application/vnd.github.raw+json" if raw else "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "fc-license-server",
+    }
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request("https://api.github.com" + path, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            payload = r.read()
+            return r.status, (payload if raw else json.loads(payload.decode("utf-8") or "null"))
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", "replace")[:300]
+    except Exception as e:
+        return 0, str(e)
+
+
+def _bk_file_url():
+    url = f"/repos/{BACKUP_REPO}/contents/{urllib.parse.quote(BACKUP_PATH)}"
+    return url + (f"?ref={urllib.parse.quote(BACKUP_BRANCH)}" if BACKUP_BRANCH else "")
+
+
+def _bk_err_text(status, detail):
+    hint = ""
+    if status in (401, 403):
+        hint = " (kiểm tra BACKUP_TOKEN còn hạn và có quyền Contents: Read and write trên repo sao lưu)"
+    elif status == 404:
+        hint = " (kiểm tra BACKUP_REPO / BACKUP_BRANCH và token đã được cấp quyền cho repo đó)"
+    elif status == 0:
+        hint = " (không kết nối được GitHub)"
+    return f"GitHub trả lỗi {status}{hint}: {detail}"
+
+
+def backup_snapshot():
+    """Chụp toàn bộ bảng licenses -> (nội dung file JSON, số key). Mỗi key một dòng cho dễ xem lịch sử trên GitHub."""
+    conn = sqlite3.connect(APP_DB)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute("SELECT * FROM licenses ORDER BY created_at, lkey").fetchall()
+    finally:
+        conn.close()
+    lines = ",\n".join("  " + json.dumps({c: r[c] for c in BACKUP_COLS}, ensure_ascii=False) for r in rows)
+    text = '{\n "format": "fc-keys-backup",\n "version": 1,\n "keys": [\n' + lines + "\n ]\n}\n"
+    return text, len(rows)
+
+
+def _bk_push(text):
+    """Đẩy file lên GitHub. Trả None nếu OK (hoặc không có gì đổi), ngược lại trả chuỗi lỗi."""
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    if digest == _bk["last_hash"]:
+        return None
+    content = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    for _ in range(3):
+        if _bk["sha"] is None:  # chưa biết sha của file hiện có trên GitHub
+            st, d = gh_backup_request("GET", _bk_file_url())
+            if st == 200 and isinstance(d, dict):
+                _bk["sha"] = d.get("sha")
+            elif st != 404:
+                return _bk_err_text(st, d)
+        body = {"message": "backup keys " + time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()) + " UTC",
+                "content": content}
+        if _bk["sha"]:
+            body["sha"] = _bk["sha"]
+        if BACKUP_BRANCH:
+            body["branch"] = BACKUP_BRANCH
+        st, d = gh_backup_request("PUT", f"/repos/{BACKUP_REPO}/contents/{urllib.parse.quote(BACKUP_PATH)}", body)
+        if st in (200, 201) and isinstance(d, dict):
+            _bk["sha"] = (d.get("content") or {}).get("sha")
+            _bk["last_hash"] = digest
+            return None
+        if st in (409, 422):  # sha lệch (có nơi khác vừa ghi) -> lấy lại sha rồi thử lại
+            _bk["sha"] = None
+            continue
+        return _bk_err_text(st, d)
+    return "Đẩy lên GitHub bị xung đột nhiều lần liên tiếp."
+
+
+def _bk_fetch():
+    """Đọc file sao lưu trên GitHub. Trả (danh_sách_key, None) hoặc (None, chuỗi lỗi).
+    Chưa có file sao lưu nhưng repo truy cập được -> ([], None)."""
+    st, d = gh_backup_request("GET", _bk_file_url(), raw=True)
+    if st == 404:
+        st2, d2 = gh_backup_request("GET", f"/repos/{BACKUP_REPO}")
+        if st2 == 200:
+            return [], None  # repo ổn, chỉ là chưa có bản sao lưu nào
+        return None, _bk_err_text(st2 if st2 else 404, d2)
+    if st != 200:
+        return None, _bk_err_text(st, d)
+    try:
+        j = json.loads(d.decode("utf-8"))
+        items = j["keys"] if isinstance(j, dict) else j
+        if not isinstance(items, list):
+            raise ValueError
+    except Exception:
+        return None, "File sao lưu trên GitHub bị hỏng hoặc sai định dạng."
+    return items, None
+
+
+def _bk_try_restore():
+    """Nạp các key có trong bản sao lưu mà DB đang thiếu. True nếu xong (kể cả chưa có bản sao lưu)."""
+    items, err = _bk_fetch()
+    if err:
+        _bk_set_error("Chưa nạp lại được bản sao lưu: " + err)
+        return False
+    if items:
+        conn = sqlite3.connect(APP_DB)
+        try:
+            res = import_keys(conn, items, overwrite=False)
+            conn.commit()
+        finally:
+            conn.close()
+        with _bk_lock:
+            _bk["restored_at"], _bk["restored_count"] = time.time(), res["added"]
+        _bk_log(f"đã nạp lại {res['added']} key từ GitHub")
+    with _bk_lock:
+        _bk["blocked"] = False
+        _bk["err"] = None
+    return True
+
+
+def _bk_worker():
+    while True:
+        _bk_wake.wait(timeout=60)  # tỉnh dậy mỗi 60 giây để thử lại nếu đang lỗi
+        if not (_bk_wake.is_set() or _bk["dirty"] or _bk["blocked"]):
+            continue
+        time.sleep(BACKUP_DELAY)   # gom các thay đổi liên tiếp thành một lần đẩy
+        _bk_wake.clear()
+        try:
+            if _bk["blocked"]:
+                if not _bk_try_restore():
+                    continue
+                _bk["dirty"] = True  # đã trộn xong -> đẩy trạng thái hiện tại lên
+            if _bk["dirty"]:
+                _bk["dirty"] = False
+                text, n = backup_snapshot()
+                err = _bk_push(text)
+                if err:
+                    _bk["dirty"] = True
+                    _bk_set_error(err)
+                else:
+                    with _bk_lock:
+                        _bk["ok_at"], _bk["err"], _bk["count"] = time.time(), None, n
+                    _bk_log(f"đã sao lưu {n} key")
+        except Exception as e:  # không để luồng chết
+            _bk["dirty"] = True
+            _bk_set_error(f"Lỗi không mong đợi: {e}")
+
+
+def request_backup():
+    if not BACKUP_ENABLED:
+        return
+    _bk["dirty"] = True
+    _bk_wake.set()
+
+
+@app.after_request
+def _backup_hook(resp):
+    """Sau mỗi thao tác làm đổi danh sách key (tạo/khoá/mở/xoá/gia hạn/gỡ máy/đổi tên/nhập) hoặc khi
+    khách kích hoạt lần đầu thì lên lịch sao lưu. Chỉ đọc (GET) và 'online lần cuối' thì không."""
+    try:
+        if BACKUP_ENABLED and resp.status_code < 400:
+            if getattr(g, "backup_needed", False) or (
+                request.method in ("POST", "DELETE", "PUT") and request.path.startswith("/api/admin/keys")
+            ):
+                request_backup()
+    except Exception:
+        pass
+    return resp
+
+
+def backup_startup():
+    """Chạy một lần lúc khởi động: nếu DB trống (Render vừa xoá ổ đĩa) thì nạp lại key từ GitHub trước khi nhận khách."""
+    global _bk_started
+    if not BACKUP_ENABLED or _bk_started:
+        return
+    _bk_started = True
+    conn = sqlite3.connect(APP_DB)
+    try:
+        empty = conn.execute("SELECT COUNT(*) FROM licenses").fetchone()[0] == 0
+    finally:
+        conn.close()
+    if empty:
+        _bk["blocked"] = True  # chặn đẩy đè cho tới khi đọc được bản sao lưu
+        if _bk_try_restore():
+            _bk["dirty"] = True  # nạp xong thì chụp lại trạng thái hiện tại
+    threading.Thread(target=_bk_worker, name="key-backup", daemon=True).start()
+    if _bk["dirty"]:
+        _bk_wake.set()
+
+
+@app.get("/api/admin/backup/status")
+@admin_required
+def admin_backup_status():
+    with _bk_lock:
+        return jsonify(
+            enabled=BACKUP_ENABLED, repo=BACKUP_REPO if BACKUP_ENABLED else "",
+            ok_at=_bk["ok_at"], error=_bk["err"], error_at=_bk["err_at"], count=_bk["count"],
+            pending=bool(_bk["dirty"]), blocked=bool(_bk["blocked"]),
+            restored_at=_bk["restored_at"], restored_count=_bk["restored_count"],
+        )
+
+
+@app.post("/api/admin/backup/now")
+@admin_required
+def admin_backup_now():
+    if not BACKUP_ENABLED:
+        return jsonify(error="backup_disabled", message="Server chưa đặt BACKUP_REPO / BACKUP_TOKEN."), 400
+    request_backup()
+    return jsonify(ok=True)
+
+
 init_db()
+backup_startup()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8000)))
